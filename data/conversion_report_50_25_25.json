@@ -1,0 +1,420 @@
+{
+  "elapsed_sec": 334.88,
+  "args": {
+    "sdf_2d": "/home/maxim/Article/Yamp_Henlea/Peak300_Article-2/nmr_mpnn_pytorch/data/nmrshiftdb2withsignals.sd",
+    "sdf_3d": "/home/maxim/Article/Yamp_Henlea/Peak300_Article-2/NMRshiftdb2-GNN-L1Cm/nmrshiftdb2/nmrshiftdb2withsignals_3d.sd",
+    "no_3d_sdf": false,
+    "gen_3d": true,
+    "elements": "organic",
+    "max_n": 0,
+    "min_signals": 5,
+    "r_cut": 5.0,
+    "max_spatial_neighbors": 32,
+    "first_spectrum_only": false,
+    "train_split": 0.5,
+    "val_split": 0.25,
+    "seed": 42,
+    "workers": 24,
+    "out_dir": "/home/maxim/Article/Yamp_Henlea/Peak300_Article-2/nmr_mpnn_pytorch/data",
+    "tag": "50_25_25"
+  },
+  "stats": {
+    "13c_exact_dups_skipped": 33464,
+    "13c_kept_sdf2d": 2789,
+    "13c_kept_sdf3d": 30309,
+    "13c_oob_peaks_dropped": 6,
+    "13c_spec_dropped_idx_oob": 2,
+    "13c_spec_dropped_non_carbon_idx": 396,
+    "13c_spec_too_few_signals": 6266,
+    "1h_exact_dups_skipped": 13004,
+    "1h_kept_sdf2d": 582,
+    "1h_kept_sdf3d": 12943,
+    "1h_oob_peaks_dropped": 21,
+    "1h_spec_dropped_no_h_target": 7,
+    "1h_spec_too_few_signals": 4444,
+    "ch2_groups_dropped_conflicting": 703,
+    "ch2_groups_equal": 3166,
+    "ch2_groups_filled_partner": 39722,
+    "ch2_groups_split_sorted": 8173,
+    "ch3_groups_dropped_conflicting": 582,
+    "ch3_groups_kept": 45667,
+    "drop_disallowed_element": 11156,
+    "drop_elem_Ag": 2,
+    "drop_elem_Al": 14,
+    "drop_elem_As": 46,
+    "drop_elem_B": 369,
+    "drop_elem_Bi": 2,
+    "drop_elem_Br": 5893,
+    "drop_elem_Ga": 2,
+    "drop_elem_Ge": 151,
+    "drop_elem_Hg": 56,
+    "drop_elem_I": 1840,
+    "drop_elem_K": 2,
+    "drop_elem_Li": 17,
+    "drop_elem_Mg": 5,
+    "drop_elem_Na": 4,
+    "drop_elem_Pb": 8,
+    "drop_elem_Pd": 1,
+    "drop_elem_Sb": 4,
+    "drop_elem_Se": 677,
+    "drop_elem_Si": 2178,
+    "drop_elem_Sn": 219,
+    "drop_elem_Te": 74,
+    "drop_elem_Ti": 11,
+    "drop_elem_Tl": 4,
+    "drop_elem_W": 1,
+    "drop_elem_Zn": 12,
+    "drop_multi_fragment": 149,
+    "drop_radical": 13,
+    "drop_rdkit_parse_none": 158,
+    "drop_sanitize_fail": 82,
+    "drop_unspecified_or_dative_bond": 20,
+    "geom_2d_only": 83,
+    "geom_etkdg_failed_fallback_2d": 27,
+    "geom_repaired_etkdg": 2230,
+    "geom_valid_3d_as_is": 32208,
+    "hetero_multi_h_dropped_conflicting": 3,
+    "sdf2d_total_records": 58187,
+    "sdf3d_total_records": 40699,
+    "single_h_dropped_conflicting": 831,
+    "skip_no_13c_or_1h": 14880
+  },
+  "summary_13C": {
+    "nucleus": "13C",
+    "n_mols": 33098,
+    "n_nodes_total": 1067996,
+    "n_edges_total": 21273870,
+    "n_labeled_atoms": 402784,
+    "node_dim": 146,
+    "edge_dim": 27,
+    "max_atoms_in_dataset": 354,
+    "mean_atoms_per_mol": 32.267689890627835,
+    "mean_edges_per_atom": 19.91942853718553,
+    "frac_3d": 0.9959212036981087,
+    "split_mols": {
+      "train": 16503,
+      "val": 8154,
+      "test": 8441
+    },
+    "split_unique_smiles": {
+      "train": 12838,
+      "val": 6393,
+      "test": 6569
+    },
+    "split_3d_mols": {
+      "train": 16423,
+      "val": 8123,
+      "test": 8417
+    },
+    "train_split": 0.5,
+    "val_split": 0.25,
+    "test_split": 0.25,
+    "seed": 42,
+    "elements_preset": "organic",
+    "max_n_limit": 0,
+    "min_signals": 5,
+    "r_cut": 5.0,
+    "max_spatial_neighbors": 32,
+    "gen_3d": true
+  },
+  "summary_1H": {
+    "nucleus": "1H",
+    "n_mols": 13525,
+    "n_nodes_total": 554844,
+    "n_edges_total": 12080536,
+    "n_labeled_atoms": 183123,
+    "node_dim": 146,
+    "edge_dim": 27,
+    "max_atoms_in_dataset": 302,
+    "mean_atoms_per_mol": 41.02358595194085,
+    "mean_edges_per_atom": 21.772851468160418,
+    "frac_3d": 0.9963031423290203,
+    "split_mols": {
+      "train": 6735,
+      "val": 3354,
+      "test": 3436
+    },
+    "split_unique_smiles": {
+      "train": 6351,
+      "val": 3156,
+      "test": 3199
+    },
+    "split_3d_mols": {
+      "train": 6712,
+      "val": 3340,
+      "test": 3423
+    },
+    "train_split": 0.5,
+    "val_split": 0.25,
+    "test_split": 0.25,
+    "seed": 42,
+    "elements_preset": "organic",
+    "max_n_limit": 0,
+    "min_signals": 5,
+    "r_cut": 5.0,
+    "max_spatial_neighbors": 32,
+    "gen_3d": true
+  },
+  "audit_samples": {
+    "drop_disallowed_element": [
+      {
+        "rec": 21,
+        "id": "2209",
+        "detail": "elems=['Br']"
+      },
+      {
+        "rec": 31,
+        "id": "2224",
+        "detail": "elems=['Se']"
+      },
+      {
+        "rec": 128,
+        "id": "2327",
+        "detail": "elems=['Br']"
+      },
+      {
+        "rec": 129,
+        "id": "2328",
+        "detail": "elems=['Br']"
+      },
+      {
+        "rec": 201,
+        "id": "2403",
+        "detail": "elems=['Br']"
+      },
+      {
+        "rec": 227,
+        "id": "2429",
+        "detail": "elems=['Br']"
+      },
+      {
+        "rec": 300,
+        "id": "2510",
+        "detail": "elems=['Br']"
+      },
+      {
+        "rec": 316,
+        "id": "2527",
+        "detail": "elems=['Br']"
+      },
+      {
+        "rec": 349,
+        "id": "2563",
+        "detail": "elems=['Br']"
+      },
+      {
+        "rec": 352,
+        "id": "2566",
+        "detail": "elems=['Br']"
+      }
+    ],
+    "drop_multi_fragment": [
+      {
+        "rec": 668,
+        "id": "7696",
+        "detail": "CCCCCC[C@@H](O)CCCCCCCCCCCOS(=O)(=O)[O-].[Na+]"
+      },
+      {
+        "rec": 750,
+        "id": "9749",
+        "detail": "CC[N+](CC)(CC)CC.[I-]"
+      },
+      {
+        "rec": 867,
+        "id": "11350",
+        "detail": "CC(C)CCC[C@@H](COS(=O)(=O)[O-])[C@H]1CC[C@H]2[C@H]3CC[C@H]4[C@@H](O)[C@H](OS(=O)"
+      },
+      {
+        "rec": 1139,
+        "id": "22187",
+        "detail": "CCCCCC[C@@H]1CC[C@@H]2CCCC[C@]23CC[C@@H](CO)[N@H+]13.[Cl-]"
+      },
+      {
+        "rec": 3828,
+        "id": "10008847",
+        "detail": "COC(=O)[C@H](N)CS.Cl"
+      },
+      {
+        "rec": 3862,
+        "id": "10008889",
+        "detail": "C[N+](C)(C)c1ccc(O)cc1.[IH-]"
+      },
+      {
+        "rec": 3895,
+        "id": "10008926",
+        "detail": "CCCCNc1ccc(C(=O)OCCN(C)C)cc1.Cl"
+      },
+      {
+        "rec": 3896,
+        "id": "10008927",
+        "detail": "CCN(CC)CCOC(=O)c1ccc(N)cc1.Cl"
+      },
+      {
+        "rec": 3944,
+        "id": "10008980",
+        "detail": "C[C@]12CC[C@@H]3c4ccc(S(=O)(=O)[O-])cc4CC[C@H]3[C@@H]1CCC2=O.[Na+]"
+      },
+      {
+        "rec": 4092,
+        "id": "10009129",
+        "detail": "CCOC(=O)[C@@]1(c2ccccc2)C=C[C@H](N(C)C)CC1.Cl"
+      }
+    ],
+    "drop_sanitize_fail": [
+      {
+        "rec": 4741,
+        "id": "10016182",
+        "detail": "Explicit valence for atom # 3 C, 5, is greater than permitted"
+      },
+      {
+        "rec": 10250,
+        "id": "10027808",
+        "detail": "Explicit valence for atom # 15 C, 5, is greater than permitted"
+      },
+      {
+        "rec": 15653,
+        "id": "20053294",
+        "detail": "Explicit valence for atom # 6 C, 5, is greater than permitted"
+      },
+      {
+        "rec": 15654,
+        "id": "20053295",
+        "detail": "Explicit valence for atom # 6 C, 5, is greater than permitted"
+      },
+      {
+        "rec": 15655,
+        "id": "20053296",
+        "detail": "Explicit valence for atom # 6 C, 5, is greater than permitted"
+      },
+      {
+        "rec": 15656,
+        "id": "20053297",
+        "detail": "Explicit valence for atom # 0 C, 5, is greater than permitted"
+      },
+      {
+        "rec": 15657,
+        "id": "20053298",
+        "detail": "Explicit valence for atom # 0 C, 5, is greater than permitted"
+      },
+      {
+        "rec": 15658,
+        "id": "20053299",
+        "detail": "Explicit valence for atom # 0 C, 5, is greater than permitted"
+      },
+      {
+        "rec": 15659,
+        "id": "20053300",
+        "detail": "Explicit valence for atom # 1 C, 5, is greater than permitted"
+      },
+      {
+        "rec": 15660,
+        "id": "20053301",
+        "detail": "Explicit valence for atom # 1 C, 5, is greater than permitted"
+      }
+    ],
+    "drop_radical": [
+      {
+        "rec": 33184,
+        "id": "20200579",
+        "detail": "c1cc[c]([Sn]([c]2ccccc2)[c]2ccccc2)cc1"
+      },
+      {
+        "rec": 10270,
+        "id": "10028028",
+        "detail": "CC(C)=C[C@@]1(O)C(=O)C(C)(C)C(=O)C(C)(C)[C@@H]1O[C@@H]1O[C]([CH]OC(=O)c2cc(O)c(O"
+      },
+      {
+        "rec": 10277,
+        "id": "10104835",
+        "detail": "[CH2][Si]([CH2])(Cl)[CH]N1C(=O)[CH][CH][CH]C1=O"
+      },
+      {
+        "rec": 18483,
+        "id": "20140739",
+        "detail": "CC(C)c1ccc([O])c(=O)c([O])c1"
+      },
+      {
+        "rec": 21235,
+        "id": "20167730",
+        "detail": "[BH-][P+]12OC3CC(CC(C3)O1)O2"
+      },
+      {
+        "rec": 33487,
+        "id": "20200579",
+        "detail": "c1cc[c]([Sn]([c]2ccccc2)[c]2ccccc2)cc1"
+      },
+      {
+        "rec": 33527,
+        "id": "20200619",
+        "detail": "[BH-][N+](CC)(CC)CC"
+      },
+      {
+        "rec": 34953,
+        "id": "20207952",
+        "detail": "CCCCC(CC)CO[P](=O)OCC(CC)CCCC"
+      },
+      {
+        "rec": 36893,
+        "id": "20211260",
+        "detail": "CCCCCCCCCCCCO[P](=O)OCCCCCCCCCCCC"
+      },
+      {
+        "rec": 58025,
+        "id": "80039378",
+        "detail": "CC(C)(C)[CH2][Os]1234(~[P+](C)(C)C)(~[P+](C)(C)C)[CH]5[C]~1=[C]~2[C]~3=[C]5~4"
+      }
+    ],
+    "drop_unspecified_or_dative_bond": [
+      {
+        "rec": 58021,
+        "id": "80039367",
+        "detail": "C[C]12=[C]~[Pt]~13456([CH2]2)[CH]1[C]~3=[C]~4[C]~5=[C]1~6"
+      },
+      {
+        "rec": 58033,
+        "id": "80039389",
+        "detail": "CC(=O)[C]12=[C]3[C]4=[C]5[CH]1[Fe]~4~5~3~21678[CH]2[C]~1=[C]~6[C]~7=[C]2~8"
+      },
+      {
+        "rec": 58034,
+        "id": "80039391",
+        "detail": "CCC(=O)[C]12=[C]3[C]4=[C]5[CH]1[Fe]~4~5~3~21678[CH]2[C]~1=[C]~6[C]~7=[C]2~8"
+      },
+      {
+        "rec": 58035,
+        "id": "80039396",
+        "detail": "[C]1=[C]2[C]3=[C]~[Hf]~1~2~3456789%10%11([CH]1[C]~4=[C]~5[C]~6=[C]1~7)[CH]1[C]~8"
+      },
+      {
+        "rec": 58036,
+        "id": "80039397",
+        "detail": "c1ccc(C2=[C](c3ccccc3)[Zr]3456789%10([CH]%11[C]~3=[C]~4[C]~5=[C]%11~6)([CH]3[C]~"
+      },
+      {
+        "rec": 58037,
+        "id": "80039398",
+        "detail": "C[Si](C)(C)[C]12=[C]3([Si](C)(C)C)[C]4([Si](C)(C)C)=[C]1([Si](C)(C)C)~[Co]~2~3~4"
+      },
+      {
+        "rec": 58038,
+        "id": "80039399",
+        "detail": "CC(C)(C)[C]12=[N]3[C]4(C(C)(C)C)=[C]1(C(C)(C)C)~[Co]~3~2~41567[CH]2[C]~1=[C]~5[C"
+      },
+      {
+        "rec": 58039,
+        "id": "80039401",
+        "detail": "C1CCC[C]2=[C](CC1)~[Ni]~213(~[C]2=[C]~1CCCCCC2)~[C]1=[C]~3CCCCCC1"
+      },
+      {
+        "rec": 58040,
+        "id": "80039402",
+        "detail": "[C]1=[C]2[CH2][Hf]~1~23456789%10%11([CH2][C]~3=[C]~4)~[C]1=[C]~5[C]~6=[C]~7[C]~8"
+      },
+      {
+        "rec": 58041,
+        "id": "80039403",
+        "detail": "[C]1=[C]2[CH2][Zr]~1~23456789%10%11([CH2][C]~3=[C]~4)~[C]1=[C]~5[C]~6=[C]~7[C]~8"
+      }
+    ]
+  }
+}

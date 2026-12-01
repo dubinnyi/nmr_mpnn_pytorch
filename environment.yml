@@ -1,0 +1,21 @@
+name: nmr_mpnn
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - numpy
+  - scipy
+  - pandas
+  - scikit-learn
+  - rdkit
+  - matplotlib
+  - tqdm
+  - pytorch
+  # Удалите или закомментируйте строку ниже для CPU-only,
+  # либо укажите конкретную версию (например, pytorch-cuda=12.4) при необходимости.
+  # DGL больше не требуется: разреженный O(N) MPNN работает на чистом PyTorch (index_add_).
+  - pytorch-cuda

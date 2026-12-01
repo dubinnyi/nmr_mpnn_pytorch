@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*~
+*.swp
+data/*.sd
+data/*.npz
+data/*.pickle
+checkpoints_*/
+plots_*/
+model/
+logs.*/
