@@ -17,6 +17,7 @@ Includes:
 """
 
 import copy
+import math
 import os
 from typing import Dict, Optional, Tuple
 
@@ -28,6 +29,8 @@ import pandas as pd
 import scipy.stats as stats
 from scipy.optimize import least_squares
 
+from losses import student_t_nll_const
+
 
 def align_ch2_df_values(
     df: pd.DataFrame,
@@ -35,6 +38,7 @@ def align_ch2_df_values(
     apply_cm: bool = False,
     group_cols: Tuple[str, ...] = ("m_pos",),
     n_iters: int = 2,
+    student_nu: Optional[float] = None,
 ) -> np.ndarray:
     """
     Vectorized CH2 permutation-invariant target alignment on a flat prediction DataFrame.
@@ -88,10 +92,15 @@ def align_ch2_df_values(
     sig = np.maximum(np.asarray(std_real, dtype=np.float64), 1e-12)
     inv_var = 1.0 / (sig * sig)
     y_swap = y[part_row]
+    df_m2 = (float(student_nu) - 2.0) if student_nu is not None else None
+
+    def _pair_cost(target_arr, mu_arr):
+        z2 = ((target_arr - mu_arr) ** 2) * inv_var
+        return np.log1p(z2 / df_m2) if df_m2 is not None else z2
 
     if not apply_cm:
-        cost_dir = ((y - mu) ** 2) * inv_var
-        cost_swp = ((y_swap - mu) ** 2) * inv_var
+        cost_dir = _pair_cost(y, mu)
+        cost_swp = _pair_cost(y_swap, mu)
         pair_dir = cost_dir + cost_dir[part_row]
         pair_swp = cost_swp + cost_swp[part_row]
         do_swap = is_pair & (pair_swp < pair_dir)
@@ -103,8 +112,8 @@ def align_ch2_df_values(
         sum_wd_g = np.bincount(gid, weights=inv_var * (y_cur - mu), minlength=n_groups)
         cm_atom = (sum_wd_g / sum_w_g)[gid]
         mu_eff = mu + cm_atom
-        cost_dir = ((y - mu_eff) ** 2) * inv_var
-        cost_swp = ((y_swap - mu_eff) ** 2) * inv_var
+        cost_dir = _pair_cost(y, mu_eff)
+        cost_swp = _pair_cost(y_swap, mu_eff)
         pair_dir = cost_dir + cost_dir[part_row]
         pair_swp = cost_swp + cost_swp[part_row]
         do_swap = is_pair & (pair_swp < pair_dir)
@@ -218,10 +227,11 @@ def compute_split_metrics(
     cm_norm: str = "L2",
     lambda_penalty: float = 0.0,
     ch2_perm_invariant: bool = True,
+    student_nu: Optional[float] = 3.0,
 ) -> Dict[str, float]:
     """
     Compute full atom-level, molecule-calibrated, uncertainty-error, and Student-t metrics
-    on a single split prediction DataFrame.
+    on a single split prediction DataFrame (exact parity with GNN v3).
     """
     if len(df) == 0:
         return {}
@@ -231,8 +241,8 @@ def compute_split_metrics(
     pred_mu = df["pred_mu"].to_numpy(dtype=np.float64)
 
     if ch2_perm_invariant:
-        y_raw = align_ch2_df_values(df, std_align, apply_cm=False)
-        y_cal = align_ch2_df_values(df, std_align, apply_cm=True)
+        y_raw = align_ch2_df_values(df, std_align, apply_cm=False, student_nu=student_nu)
+        y_cal = align_ch2_df_values(df, std_align, apply_cm=True, student_nu=student_nu)
     else:
         y_raw = df["value"].to_numpy(dtype=np.float64)
         y_cal = y_raw
@@ -252,8 +262,27 @@ def compute_split_metrics(
 
     var_real = np.maximum(std_real ** 2, float(std_reg) ** 2)
     log_2pi = np.log(2.0 * np.pi)
-    nll_raw = float(np.mean(0.5 * (delta_raw ** 2 / var_real + np.log(var_real) + log_2pi)))
-    nll_cal = float(np.mean(0.5 * (delta_cal ** 2 / var_real + np.log(var_real) + log_2pi)))
+    nll_raw_gauss = float(np.mean(0.5 * (delta_raw ** 2 / var_real + np.log(var_real) + log_2pi)))
+    nll_cal_gauss = float(np.mean(0.5 * (delta_cal ** 2 / var_real + np.log(var_real) + log_2pi)))
+
+    nu_eval = float(student_nu) if student_nu is not None else 3.0
+    c_t = student_t_nll_const(nu_eval)
+    nll_raw_t = float(
+        np.mean(
+            0.5 * np.log(var_real)
+            + 0.5 * (nu_eval + 1.0) * np.log1p((delta_raw ** 2) / ((nu_eval - 2.0) * var_real))
+            + c_t
+        )
+    )
+    nll_cal_t = float(
+        np.mean(
+            0.5 * np.log(var_real)
+            + 0.5 * (nu_eval + 1.0) * np.log1p((delta_cal ** 2) / ((nu_eval - 2.0) * var_real))
+            + c_t
+        )
+    )
+    nll_raw = nll_raw_t if student_nu is not None else nll_raw_gauss
+    nll_cal = nll_cal_t if student_nu is not None else nll_cal_gauss
 
     z_raw = delta_raw / std_real
     z_raw = z_raw[np.isfinite(z_raw)]
@@ -298,6 +327,10 @@ def compute_split_metrics(
         "rmse_cal": float(np.sqrt(np.mean(delta_cal ** 2))),
         "nll_raw": nll_raw,
         "nll_cal": nll_cal,
+        "nll_raw_gauss": nll_raw_gauss,
+        "nll_cal_gauss": nll_cal_gauss,
+        "nll_raw_t": nll_raw_t,
+        "nll_cal_t": nll_cal_t,
         "pen": pen_weighted,
         "tot_loss": tot_loss,
         "std_mean": float(np.mean(std_real)),
@@ -340,19 +373,22 @@ def compute_and_append_epoch_metrics(
     protocol: str,
     cm_norm: str = "L2",
     lambda_penalty: float = 0.0,
+    loss_type: str = "beta_t_nll",
     beta: float = 0.5,
+    student_nu: Optional[float] = 3.0,
     ch2_perm_invariant: bool = True,
     metrics_csv_path: Optional[str] = None,
 ) -> Dict[str, float]:
     """
-    Compute train + eval metrics row matching NMRshiftdb2-GNN-L1Cm schema and optionally
+    Compute train + eval metrics row matching NMRshiftdb2-GNN-L1Cm v3 schema and optionally
     append to `<checkpoint_prefix>_metrics.csv`.
     """
     row: Dict[str, object] = {
         "epoch": int(epoch_i),
         "protocol": protocol,
-        "loss_type": "beta_nll",
+        "loss_type": loss_type,
         "beta": float(beta),
+        "student_nu": float(student_nu) if student_nu is not None else np.nan,
         "cm_norm": cm_norm,
         "lambda_penalty": float(lambda_penalty),
     }
@@ -365,6 +401,7 @@ def compute_and_append_epoch_metrics(
             cm_norm=cm_norm,
             lambda_penalty=lambda_penalty,
             ch2_perm_invariant=ch2_perm_invariant,
+            student_nu=student_nu,
         )
         for k, v in m.items():
             row[f"{tag}_{k}"] = v
@@ -391,17 +428,16 @@ def compute_and_append_epoch_metrics(
         write_header = not os.path.exists(metrics_csv_path)
         row_df.to_csv(metrics_csv_path, mode="a", header=write_header, index=False, float_format="%.6f")
 
-    rel_key = "rel_d_nu_cal" if protocol == "molcalib" else "rel_d_nu_raw"
     print(
         f"  [Metrics Ep {epoch_i:04d}] "
         f"te_mae={row.get('te_mae', np.nan):.4f} | te_mae_cal={row.get('te_mae_cal', np.nan):.4f} | "
-        f"te_rmse={row.get('te_rmse', np.nan):.4f} | "
+        f"te_rmse_cal={row.get('te_rmse_cal', np.nan):.4f} | "
         f"te_nll={row.get('te_nll_cal' if protocol == 'molcalib' else 'te_nll_raw', np.nan):.4f} | "
         f"sig={row.get('te_std_mean', np.nan):.3f} (alea={row.get('te_std_alea_mean', np.nan):.3f}, "
         f"epi={row.get('te_std_epi_mean', np.nan):.3f}) | "
-        f"cov68={row.get('te_cov68', np.nan):.3f} cov95={row.get('te_cov95', np.nan):.3f} | "
-        f"rho={row.get('te_spearman_raw', np.nan):.3f} | "
-        f"{rel_key}={row.get(rel_key, np.nan):.3f}"
+        f"cov68c={row.get('te_cov68_cal', np.nan):.3f} cov95c={row.get('te_cov95_cal', np.nan):.3f} | "
+        f"rho={row.get('te_spearman_cal', np.nan):.3f} | "
+        f"rel_d_nu_cal={row.get('rel_d_nu_cal', np.nan):.3f} (te_nu={row.get('te_nu_cal', np.nan):.2f})"
     )
     return row
 
@@ -415,13 +451,14 @@ def save_zscore_and_stats_plots(
     out_stats_path: str,
     title_label: str = "",
     ch2_perm_invariant: bool = True,
+    student_nu: Optional[float] = 3.0,
 ):
     """Generate Z-score histogram/ECDF + Sigma/C_m plots (parity with NMRshiftdb2-GNN-L1Cm)."""
     def _prep(df):
         std_real = df["pred_std"].to_numpy(dtype=np.float64)
         pred_mu = df["pred_mu"].to_numpy(dtype=np.float64)
         if ch2_perm_invariant:
-            y = align_ch2_df_values(df, np.maximum(std_real, float(std_reg)), apply_cm=apply_cm)
+            y = align_ch2_df_values(df, np.maximum(std_real, float(std_reg)), apply_cm=apply_cm, student_nu=student_nu)
         else:
             y = df["value"].to_numpy(dtype=np.float64)
         delta = y - pred_mu
@@ -582,7 +619,9 @@ class EarlyStopping:
         else:
             target_val = float(val_loss)
 
-        sc_key = "tr_sc_cal" if self.stage == "molcalib" else "tr_sc_raw"
+        # GNN v3 parity: monitor calibrated z-scores (z_cal) in BOTH warmup and molcalib
+        # so transient global offset drift (C_m) does not cause noisy nu_raw -> 100 spikes.
+        sc_key = "tr_sc_cal"
         tr_sc = metrics_row.get(sc_key, 1.0) if metrics_row is not None else 1.0
         in_base_training = (epoch_i < self.min_epochs) or (np.isfinite(tr_sc) and tr_sc > 3.0)
 
@@ -592,10 +631,10 @@ class EarlyStopping:
         )
 
         if metrics_row is not None and df_enabled:
-            d_nu_key = "d_nu_cal" if self.stage == "molcalib" else "d_nu_raw"
-            rel_key = "rel_d_nu_cal" if self.stage == "molcalib" else "rel_d_nu_raw"
-            tr_nu_key = "tr_nu_cal" if self.stage == "molcalib" else "tr_nu_raw"
-            te_nu_key = "te_nu_cal" if self.stage == "molcalib" else "te_nu_raw"
+            d_nu_key = "d_nu_cal"
+            rel_key = "rel_d_nu_cal"
+            tr_nu_key = "tr_nu_cal"
+            te_nu_key = "te_nu_cal"
 
             d_nu = metrics_row.get(d_nu_key, np.nan)
             tr_nu = metrics_row.get(tr_nu_key, np.nan)

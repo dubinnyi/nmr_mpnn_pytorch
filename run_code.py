@@ -1,13 +1,16 @@
 """
-Training & evaluation pipeline for O(N) SparseNMRMPNN with Beta-NLL uncertainty quantification.
+Training & evaluation pipeline for O(N) SparseNMRMPNN with Beta-Student-t-NLL / Beta-NLL.
 
-Implements full parity with NMRshiftdb2-GNN-L1Cm (`respredict_pipeline.py`):
-  - Deterministic 50 / 25 / 25 train / val / test split;
-  - Two-stage training protocol: `warmup` (BetaNLLLoss) -> `molcalib` (BetaNLLCalibrationLoss
-    with L1 or L2 C_m regularization), or `--protocol auto` for both sequentially;
-  - Exact unweighted Gaussian NLL (`beta=0.0`) for validation and Student-t ECDF early stopping;
-  - Mixed precision (`bfloat16` on Ampere+ GPUs for GNN backbone, forced `float32` for
-    probabilistic heads & loss), gradient clipping (`max_grad_norm=10.0`), and NaN rollback;
+Implements full parity with GNN v3 (`NMRshiftdb2-GNN-L1Cm`, commit e1ce1b4 / exp_50_25_25_v3):
+  - Deterministic 50 / 25 / 25 train / val / test split (exact MD5 SMILES hash parity);
+  - Two-stage training protocol: `warmup` -> `molcalib` (or `--protocol auto`);
+  - Default `--loss beta_t_nll --student_nu 3.0 --beta 0.5` (variance-matched Student-t NLL)
+    or `--loss beta_nll` (Gaussian);
+  - Sparse permutation-invariant CH2 pair `(mu_bar, Delta >= 0)` readout head on 1H
+    (automatically leaving stereospecific protein atoms `ch2_partner[i]==i` untouched);
+  - Exact unweighted NLL (`beta=0.0`) validation + calibrated z-score (`rel_d_nu_cal`,
+    `min_te_nu=1.5`, `df_patience=3`, `patience=15`, base-guard) Student-t EarlyStopping;
+  - AMP `bfloat16` backbone + forced `float32` probabilistic heads/loss + NaN rollback;
   - Final held-out test set evaluation with full error, uncertainty decomposition,
     coverage, Spearman correlation, rejection curves, CSVs, and Z-score/Sigma plots.
 """
@@ -26,7 +29,12 @@ from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
 from dataset import load_3way_datasets
-from losses import BetaNLLCalibrationLoss, BetaNLLLoss
+from losses import (
+    BetaNLLCalibrationLoss,
+    BetaNLLLoss,
+    BetaStudentTNLLCalibrationLoss,
+    BetaStudentTNLLLoss,
+)
 from metrics import (
     EarlyStopping,
     compute_and_append_epoch_metrics,
@@ -81,6 +89,7 @@ def run_epoch(
                 batch_dev["edge_attr"],
                 batch_dev["batch_idx"],
                 mol_idx=batch_dev["mol_idx"],
+                ch2_partner=batch_dev["ch2_partner"],
             )
 
             loss = nll = penalty = None
@@ -99,7 +108,6 @@ def run_epoch(
         if return_df:
             mask_flat = batch["mask"].squeeze(-1).numpy() > 0.5
             if np.any(mask_flat):
-                # Map global ch2_partner back to local per-molecule atom index
                 batch_idx_np = batch["batch_idx"].numpy()
                 n_nodes_np = batch["n_nodes"].numpy()
                 node_starts = np.concatenate([[0], np.cumsum(n_nodes_np[:-1])])
@@ -179,7 +187,6 @@ def train_stage(
     net: SparseNMRMPNN,
     stage: str,
     dl_train: DataLoader,
-    dl_val: DataLoader,
     dl_train_eval: DataLoader,
     dl_val_eval: DataLoader,
     dl_test_eval: DataLoader,
@@ -192,41 +199,54 @@ def train_stage(
     lambda_penalty: float,
     cm_norm: str,
 ):
+    t_stage_start = time.time()
     ch2_perm = not args.no_ch2_perm
+    eff_student_nu = float(args.student_nu) if args.loss_type == "beta_t_nll" else None
+
     if stage == "molcalib":
         lr = args.lr if args.lr is not None else 3e-5
         max_epochs = min(args.max_epochs, 300)
         min_epochs = args.min_epochs if args.min_epochs is not None else 5
         default_rel_d_nu = 0.25
-        criterion = BetaNLLCalibrationLoss(
-            beta=args.beta,
-            min_var=net_params["min_var"],
-            lambda_penalty=lambda_penalty,
-            cm_norm=cm_norm,
-            ch2_perm_invariant=ch2_perm,
-        )
-        val_criterion = BetaNLLCalibrationLoss(
-            beta=0.0,
-            min_var=net_params["min_var"],
-            lambda_penalty=lambda_penalty,
-            cm_norm=cm_norm,
-            ch2_perm_invariant=ch2_perm,
-        )
+        if args.loss_type == "beta_t_nll":
+            criterion = BetaStudentTNLLCalibrationLoss(
+                nu=eff_student_nu, beta=args.beta, min_var=net_params["min_var"],
+                lambda_penalty=lambda_penalty, cm_norm=cm_norm, ch2_perm_invariant=ch2_perm,
+            )
+            val_criterion = BetaStudentTNLLCalibrationLoss(
+                nu=eff_student_nu, beta=0.0, min_var=net_params["min_var"],
+                lambda_penalty=lambda_penalty, cm_norm=cm_norm, ch2_perm_invariant=ch2_perm,
+            )
+        else:
+            criterion = BetaNLLCalibrationLoss(
+                beta=args.beta, min_var=net_params["min_var"],
+                lambda_penalty=lambda_penalty, cm_norm=cm_norm, ch2_perm_invariant=ch2_perm,
+            )
+            val_criterion = BetaNLLCalibrationLoss(
+                beta=0.0, min_var=net_params["min_var"],
+                lambda_penalty=lambda_penalty, cm_norm=cm_norm, ch2_perm_invariant=ch2_perm,
+            )
     else:
         lr = args.lr if args.lr is not None else 5e-4
         max_epochs = min(args.max_epochs, 300)
         min_epochs = args.min_epochs if args.min_epochs is not None else 10
         default_rel_d_nu = 0.18
-        criterion = BetaNLLLoss(
-            beta=args.beta,
-            min_var=net_params["min_var"],
-            ch2_perm_invariant=ch2_perm,
-        )
-        val_criterion = BetaNLLLoss(
-            beta=0.0,
-            min_var=net_params["min_var"],
-            ch2_perm_invariant=ch2_perm,
-        )
+        if args.loss_type == "beta_t_nll":
+            criterion = BetaStudentTNLLLoss(
+                nu=eff_student_nu, beta=args.beta, min_var=net_params["min_var"],
+                ch2_perm_invariant=ch2_perm,
+            )
+            val_criterion = BetaStudentTNLLLoss(
+                nu=eff_student_nu, beta=0.0, min_var=net_params["min_var"],
+                ch2_perm_invariant=ch2_perm,
+            )
+        else:
+            criterion = BetaNLLLoss(
+                beta=args.beta, min_var=net_params["min_var"], ch2_perm_invariant=ch2_perm,
+            )
+            val_criterion = BetaNLLLoss(
+                beta=0.0, min_var=net_params["min_var"], ch2_perm_invariant=ch2_perm,
+            )
 
     if args.smoke_test:
         max_epochs = 2
@@ -236,15 +256,16 @@ def train_stage(
         None if args.max_d_nu is not None else default_rel_d_nu
     )
 
-    print("\n" + "=" * 72)
+    print("\n" + "=" * 78)
     print(
-        f"STAGE: {stage.upper()} | nuc={args.nucleus} | beta={args.beta} | "
-        f"lr={lr} | wd={args.weight_decay} | ch2_perm={ch2_perm} | "
+        f"STAGE: {stage.upper()} | nuc={args.nucleus} | loss={args.loss_type} "
+        f"(nu={eff_student_nu}, beta={args.beta}) | ch2_pair_head={net_params['ch2_pair_head']} | "
+        f"ch2_perm={ch2_perm} | lr={lr} | wd={args.weight_decay} | "
         f"cm_norm={cm_norm} (lambda={lambda_penalty if stage == 'molcalib' else 0.0}) | "
-        f"min_epochs={min_epochs}, patience={args.patience}, df_patience={args.df_patience}, "
-        f"max_rel_d_nu={max_rel_d_nu}, min_te_nu={args.min_te_nu}"
+        f"min_ep={min_epochs}, pat={args.patience}, df_pat={args.df_patience}, "
+        f"max_rel_d_nu_cal={max_rel_d_nu}, min_te_nu={args.min_te_nu}"
     )
-    print("=" * 72)
+    print("=" * 78)
 
     optimizer = torch.optim.Adam(
         net.parameters(), lr=lr, weight_decay=args.weight_decay, eps=1e-8
@@ -268,8 +289,10 @@ def train_stage(
 
     last_good_state = copy.deepcopy(net.state_dict())
     metrics_csv_path = f"{checkpoint_prefix}_metrics.csv"
+    epochs_run = 0
 
     for epoch_i in range(max_epochs):
+        epochs_run = epoch_i + 1
         net.train()
         train_res = run_epoch(
             net, optimizer, criterion, dl_train, device,
@@ -280,8 +303,9 @@ def train_stage(
         tr_loss = train_res["running_loss"] / pts if pts > 0 else float("nan")
         tr_nll = train_res["running_nll"] / pts if pts > 0 else float("nan")
         print(
-            f"Epoch {epoch_i:04d} | Train beta-NLL: {tr_loss:.4f} | Train NLL: {tr_nll:.4f} | "
-            f"LR: {optimizer.param_groups[0]['lr']:.2e} | Time: {train_res['time']:.1f}s"
+            f"Epoch {epoch_i:04d} | Train {args.loss_type}: {tr_loss:.4f} | Train NLL: {tr_nll:.4f} | "
+            f"LR: {optimizer.param_groups[0]['lr']:.2e} | Time: {train_res['time']:.1f}s",
+            flush=True,
         )
 
         if not np.isfinite(tr_loss) or has_nonfinite_parameters(net):
@@ -289,7 +313,7 @@ def train_stage(
             net.load_state_dict(rollback)
             for pg in optimizer.param_groups:
                 pg["lr"] = max(pg["lr"] * 0.5, 1e-6)
-            print(f"  [WARNING] Non-finite loss/weights at ep {epoch_i}! Rolled back and halved LR.")
+            print(f"  [WARNING] Non-finite loss/weights at ep {epoch_i}! Rolled back and halved LR.", flush=True)
             continue
 
         last_good_state = copy.deepcopy(net.state_dict())
@@ -318,7 +342,9 @@ def train_stage(
                 protocol=stage,
                 cm_norm=cm_norm,
                 lambda_penalty=lambda_penalty if stage == "molcalib" else 0.0,
+                loss_type=args.loss_type,
                 beta=args.beta,
+                student_nu=eff_student_nu,
                 ch2_perm_invariant=ch2_perm,
                 metrics_csv_path=metrics_csv_path,
             )
@@ -334,6 +360,7 @@ def train_stage(
                     out_stats_path=os.path.join(plots_dir, f"{stage_name}.stats.{epoch_i:08d}.png"),
                     title_label=f"{stage_name}.ep{epoch_i}",
                     ch2_perm_invariant=ch2_perm,
+                    student_nu=eff_student_nu,
                 )
 
             early_stopping(val_loss=val_loss, model=net, epoch_i=epoch_i, metrics_row=metrics_row)
@@ -341,18 +368,18 @@ def train_stage(
         scheduler.step()
 
         if early_stopping.early_stop:
-            print(f"\n--- EARLY STOPPING TRIGGERED at epoch {epoch_i} ---")
-            print(f"Reason: {early_stopping.stop_reason}")
+            print(f"\n--- EARLY STOPPING TRIGGERED at epoch {epoch_i} ---", flush=True)
+            print(f"Reason: {early_stopping.stop_reason}", flush=True)
             break
 
     if early_stopping.best_state is not None:
         print(
             f"Restoring best weights (epoch {early_stopping.best_epoch}, "
-            f"{early_stopping.metric_name}={early_stopping.best_loss:.4f})."
+            f"{early_stopping.metric_name}={early_stopping.best_loss:.4f}).",
+            flush=True,
         )
         net.load_state_dict(early_stopping.best_state)
 
-    # Save best state & evaluate held-out test set
     best_state_path = f"{checkpoint_prefix}.best.state"
     os.makedirs(os.path.dirname(os.path.abspath(best_state_path)), exist_ok=True)
     torch.save(net.state_dict(), best_state_path)
@@ -372,23 +399,30 @@ def train_stage(
             pred_only=True, return_df=True, nucleus=args.nucleus, progress_bar=False,
         )
 
+    stage_elapsed = time.time() - t_stage_start
     final_summary = {
         "stage": stage,
+        "loss_type": args.loss_type,
+        "student_nu": eff_student_nu,
+        "beta": args.beta,
+        "ch2_pair_head": net_params["ch2_pair_head"],
+        "epochs_run": epochs_run,
+        "elapsed_min": round(stage_elapsed / 60.0, 2),
         "best_epoch": early_stopping.best_epoch,
         "best_metric_name": early_stopping.metric_name,
         "best_metric_val": early_stopping.best_loss,
         "stop_reason": early_stopping.stop_reason,
         "train": compute_split_metrics(
             tr_best["pred_df"], min_std_ppm, stage, cm_norm,
-            lambda_penalty if stage == "molcalib" else 0.0, ch2_perm,
+            lambda_penalty if stage == "molcalib" else 0.0, ch2_perm, student_nu=eff_student_nu,
         ),
         "val": compute_split_metrics(
             val_best["pred_df"], min_std_ppm, stage, cm_norm,
-            lambda_penalty if stage == "molcalib" else 0.0, ch2_perm,
+            lambda_penalty if stage == "molcalib" else 0.0, ch2_perm, student_nu=eff_student_nu,
         ),
         "test": compute_split_metrics(
             te_best["pred_df"], min_std_ppm, stage, cm_norm,
-            lambda_penalty if stage == "molcalib" else 0.0, ch2_perm,
+            lambda_penalty if stage == "molcalib" else 0.0, ch2_perm, student_nu=eff_student_nu,
         ),
     }
 
@@ -406,6 +440,7 @@ def train_stage(
             out_stats_path=os.path.join(plots_dir, f"{stage_name}.stats.best.png"),
             title_label=f"{stage_name}.best (Test)",
             ch2_perm_invariant=ch2_perm,
+            student_nu=eff_student_nu,
         )
 
     with open(f"{checkpoint_prefix}.summary.json", "w") as f:
@@ -413,34 +448,37 @@ def train_stage(
 
     t_m = final_summary["test"]
     print(
-        f"\n[HELD-OUT TEST | {stage.upper()} | {args.nucleus}] "
-        f"MAE={t_m['mae']:.4f}, MAE_cal={t_m['mae_cal']:.4f}, RMSE={t_m['rmse']:.4f}, "
-        f"NLL_raw={t_m['nll_raw']:.4f}, NLL_cal={t_m['nll_cal']:.4f}, "
-        f"sig={t_m['std_mean']:.3f} (alea={t_m['std_alea_mean']:.3f}, epi={t_m['std_epi_mean']:.3f}), "
-        f"cov68={t_m['cov68']:.3f}, cov95={t_m['cov95']:.3f}, "
-        f"spearman={t_m['spearman_raw']:.3f}, "
-        f"rej(0/5/20/50%)={t_m['mae_rej00']:.3f}/{t_m['mae_rej05']:.3f}/{t_m['mae_rej20']:.3f}/{t_m['mae_rej50']:.3f}"
+        f"\n[HELD-OUT TEST | {stage.upper()} | {args.nucleus} | {final_summary['elapsed_min']:.1f} min] "
+        f"MAE={t_m['mae']:.4f}, MAE_cal={t_m['mae_cal']:.4f}, RMSE_cal={t_m['rmse_cal']:.4f}, "
+        f"NLL_g={t_m['nll_cal_gauss']:.4f}, NLL_t={t_m['nll_cal_t']:.4f}, "
+        f"sig={t_m['std_mean']:.4f} (alea={t_m['std_alea_mean']:.4f}, epi={t_m['std_epi_mean']:.4f}), "
+        f"cov68c={100*t_m['cov68_cal']:.2f}%, cov95c={100*t_m['cov95_cal']:.2f}%, "
+        f"spearman_c={t_m['spearman_cal']:.4f}, nu_cal={t_m['nu_cal']:.2f}, "
+        f"rej(0/5/20/50%)={t_m['mae_rej00']:.3f}/{t_m['mae_rej05']:.3f}/{t_m['mae_rej20']:.3f}/{t_m['mae_rej50']:.3f}",
+        flush=True,
     )
     return best_state_path, final_summary
 
 
 def main():
-    parser = argparse.ArgumentParser(description="O(N) SparseNMRMPNN Beta-NLL Training Pipeline")
+    parser = argparse.ArgumentParser(description="O(N) SparseNMRMPNN Beta-Student-t-NLL Training Pipeline")
     parser.add_argument("--nucleus", type=str, choices=["13C", "1H"], default="13C")
     parser.add_argument("--data", type=str, default="", help="Path to sparse .npz dataset")
-    parser.add_argument("--protocol", type=str, choices=["warmup", "molcalib", "auto"], default="warmup")
+    parser.add_argument("--protocol", type=str, choices=["warmup", "molcalib", "auto"], default="auto")
+    parser.add_argument("--loss", "--loss_type", dest="loss_type", type=str, choices=["beta_t_nll", "beta_nll"], default="beta_t_nll")
+    parser.add_argument("--student_nu", type=float, default=3.0, help="Student-t df nu > 2.0 (default: 3.0, matches GNN v3)")
     parser.add_argument("--weights", type=str, default="", help="Pretrained checkpoint .state path")
     parser.add_argument("--beta", type=float, default=0.5, help="Beta-NLL exponent in [0, 1] (default: 0.5)")
     parser.add_argument("--node_dim", type=int, default=256, help="Core GNN hidden dimension (default: 256)")
     parser.add_argument("--edge_dim", type=int, default=64, help="Compact edge hidden dimension (default: 64)")
     parser.add_argument("--layer_n", type=int, default=8, help="Number of MPNN layers (default: 8)")
-    parser.add_argument("--ffn_dim", type=int, default=1664, help="SwiGLU FFN dim (~17.37M total params)")
-    parser.add_argument("--grad_checkpoint", action="store_true", help="Always enable gradient checkpointing")
+    parser.add_argument("--ffn_dim", type=int, default=1664, help="SwiGLU FFN dim (~17.5M total params)")
     parser.add_argument("--resnet_d", type=int, default=128)
     parser.add_argument("--resnet_depth", type=int, default=3)
     parser.add_argument("--mixture_n", type=int, default=5)
     parser.add_argument("--mixture_obs", type=int, default=4)
     parser.add_argument("--dropout", type=float, default=0.05)
+    parser.add_argument("--grad_checkpoint", action="store_true", help="Always enable gradient checkpointing")
     parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--min_signals", type=int, default=5)
     parser.add_argument("--lr", type=float, default=None)
@@ -453,6 +491,7 @@ def main():
     cm_group.add_argument("--L2Cm", action="store_true")
     parser.add_argument("--lambda_penalty", type=float, default=None)
     parser.add_argument("--no_ch2_perm", action="store_true")
+    parser.add_argument("--no_ch2_pair_head", action="store_true")
     parser.add_argument("--max_epochs", type=int, default=300)
     parser.add_argument("--min_epochs", type=int, default=None)
     parser.add_argument("--eval_every", type=int, default=1)
@@ -465,11 +504,13 @@ def main():
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=4321)
     parser.add_argument("--no_tqdm", action="store_true")
-    parser.add_argument("--smoke_test", action="store_true", help="2-batch, 2-epoch end-to-end verification")
+    parser.add_argument("--smoke_test", "--smoke-test", dest="smoke_test", action="store_true", help="2-batch, 2-epoch end-to-end verification")
     args = parser.parse_args()
 
     if args.protocol == "molcalib" and not args.weights:
         raise ValueError("--protocol molcalib requires --weights <path> (or use --protocol auto).")
+    if args.loss_type == "beta_t_nll" and args.student_nu <= 2.0:
+        raise ValueError(f"--student_nu must be > 2.0 for variance-matched beta_t_nll, got {args.student_nu}")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -498,29 +539,31 @@ def main():
     print(
         f"Loaded {data_path} | nucleus={args.nucleus} | "
         f"Train={len(ds_train)}, Val={len(ds_val)}, Test={len(ds_test)} | "
-        f"node_in_dim={node_in_dim}, edge_in_dim={edge_in_dim} | device={device}"
+        f"node_in_dim={node_in_dim}, edge_in_dim={edge_in_dim} | device={device}",
+        flush=True,
     )
 
     nw = 0 if args.smoke_test else args.num_workers
+    pw = nw > 0
     dl_train = DataLoader(
         ds_train, batch_size=args.batch_size, shuffle=True,
-        collate_fn=collate_sparse_graphs, pin_memory=(device.type == "cuda"), num_workers=nw,
-    )
-    dl_val = DataLoader(
-        ds_val, batch_size=args.batch_size, shuffle=False,
-        collate_fn=collate_sparse_graphs, pin_memory=(device.type == "cuda"), num_workers=nw,
+        collate_fn=collate_sparse_graphs, pin_memory=(device.type == "cuda"),
+        num_workers=nw, persistent_workers=pw,
     )
     dl_train_eval = DataLoader(
         ds_train, batch_size=64, shuffle=False,
-        collate_fn=collate_sparse_graphs, pin_memory=(device.type == "cuda"), num_workers=nw,
+        collate_fn=collate_sparse_graphs, pin_memory=(device.type == "cuda"),
+        num_workers=nw, persistent_workers=pw,
     )
     dl_val_eval = DataLoader(
         ds_val, batch_size=64, shuffle=False,
-        collate_fn=collate_sparse_graphs, pin_memory=(device.type == "cuda"), num_workers=nw,
+        collate_fn=collate_sparse_graphs, pin_memory=(device.type == "cuda"),
+        num_workers=nw, persistent_workers=pw,
     )
     dl_test_eval = DataLoader(
         ds_test, batch_size=64, shuffle=False,
-        collate_fn=collate_sparse_graphs, pin_memory=(device.type == "cuda"), num_workers=nw,
+        collate_fn=collate_sparse_graphs, pin_memory=(device.type == "cuda"),
+        num_workers=nw, persistent_workers=pw,
     )
 
     min_std_ppm = args.min_error if args.min_error is not None else (0.1 if args.nucleus == "13C" else 0.01)
@@ -533,6 +576,8 @@ def main():
         lambda_penalty = 0.1 if cm_norm == "L1" else 0.2
     else:
         lambda_penalty = 1.0 if cm_norm == "L1" else 5.0
+
+    ch2_pair_head = (args.nucleus == "1H") and (not args.no_ch2_pair_head)
 
     net_params = {
         "node_in_dim": node_in_dim,
@@ -550,17 +595,18 @@ def main():
         "min_var": min_std_ppm ** 2,
         "init_var": init_std_ppm ** 2,
         "max_var": max_std_ppm ** 2,
+        "ch2_pair_head": ch2_pair_head,
         "grad_checkpoint": args.grad_checkpoint,
     }
 
     net = SparseNMRMPNN(**net_params).to(device)
     n_params = sum(p.numel() for p in net.parameters())
-    print(f"Model: SparseNMRMPNN | Parameters: {n_params:,} ({n_params / 1e6:.3f}M)")
+    print(f"Model: SparseNMRMPNN | Parameters: {n_params:,} ({n_params / 1e6:.3f}M) | ch2_pair_head={ch2_pair_head}", flush=True)
 
     if args.weights:
         sd = torch.load(args.weights, map_location=device, weights_only=True)
         net.load_state_dict(sd, strict=True)
-        print(f"Loaded pretrained weights from: {args.weights}")
+        print(f"Loaded pretrained weights from: {args.weights}", flush=True)
 
     ckpt_dir = os.path.join(root_dir, f"checkpoints_{args.nucleus}")
     plots_dir = os.path.join(root_dir, f"plots_{args.nucleus}")
@@ -569,9 +615,10 @@ def main():
 
     stages = ["warmup", "molcalib"] if args.protocol == "auto" else [args.protocol]
     beta_tag = f"b{str(args.beta).replace('.', 'p')}"
+    loss_tag = f"betatnll_nu{args.student_nu:g}".replace(".", "p") if args.loss_type == "beta_t_nll" else "betanll"
 
     for stage in stages:
-        stage_name = f"mpnn_{args.nucleus}_{stage}_betanll_{beta_tag}.{int(time.time() % 1e8):08d}"
+        stage_name = f"mpnn_{args.nucleus}_{stage}_{loss_tag}_{beta_tag}.{int(time.time() % 1e8):08d}"
         prefix = os.path.join(ckpt_dir, stage_name)
         meta_out = {
             "net_name": "SparseNMRMPNN",
@@ -581,10 +628,13 @@ def main():
             "nucleus": args.nucleus,
             "data_path": data_path,
             "data_meta": ds_meta,
+            "loss_type": args.loss_type,
+            "student_nu": args.student_nu if args.loss_type == "beta_t_nll" else None,
             "beta": args.beta,
             "cm_norm": cm_norm,
             "lambda_penalty": lambda_penalty,
             "ch2_perm_invariant": not args.no_ch2_perm,
+            "ch2_pair_head": ch2_pair_head,
             "args": vars(args),
         }
         with open(f"{prefix}.json", "w") as f:
@@ -594,7 +644,6 @@ def main():
             net=net,
             stage=stage,
             dl_train=dl_train,
-            dl_val=dl_val,
             dl_train_eval=dl_train_eval,
             dl_val_eval=dl_val_eval,
             dl_test_eval=dl_test_eval,
@@ -613,7 +662,7 @@ def main():
                 p = prefix + ext
                 if os.path.exists(p):
                     os.remove(p)
-            print(f"[SMOKE TEST] Cleaned up temporary files for stage '{stage}'.")
+            print(f"[SMOKE TEST] Cleaned up temporary files for stage '{stage}'.", flush=True)
 
 
 if __name__ == "__main__":

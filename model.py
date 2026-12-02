@@ -46,7 +46,12 @@ class ProbabilisticResNetHead(nn.Module):
     """
     Lightweight residual readout head outputting both chemical shift mean (mu)
     and strictly positive physical variance (var in ppm^2) via softplus + offset + clamp
-    (Seitzer et al., ICLR 2022 / martius-lab/beta-nll; exact parity with NMRResPredictV2).
+    (Seitzer et al., ICLR 2022 / martius-lab/beta-nll; exact parity with GNN v3).
+
+    When `ch2_pair_head=True`, adds a strictly permutation-invariant CH2 splitting head
+    predicting pair mean `mu_bar` and splitting `Delta >= 0` for unassigned CH2 pairs
+    (`ch2_partner[i] != i`), while leaving non-CH2 and stereospecifically assigned atoms
+    (`ch2_partner[i] == i`) completely untouched in strictly O(N).
     """
 
     def __init__(
@@ -59,10 +64,12 @@ class ProbabilisticResNetHead(nn.Module):
         min_var: float = 0.01,
         max_var: float = 10000.0,
         dropout: float = 0.05,
+        ch2_pair_head: bool = False,
     ):
         super().__init__()
         self.min_var = float(min_var)
         self.max_var = float(max_var)
+        self.ch2_pair_head = bool(ch2_pair_head)
         if not (self.min_var < float(init_var) <= self.max_var):
             raise ValueError(
                 f"Expected min_var < init_var <= max_var, got "
@@ -82,16 +89,54 @@ class ProbabilisticResNetHead(nn.Module):
         self.var_fc1 = nn.Linear(hidden_dim, var_h)
         self.var_fc2 = nn.Linear(var_h, out_dim)
 
-    def forward(self, x: torch.Tensor):
+        if self.ch2_pair_head:
+            split_h = max(hidden_dim // 2, 32)
+            self.split_fc1 = nn.Linear(2 * in_dim, split_h)
+            self.split_norm = nn.LayerNorm(split_h)
+            self.split_fc2 = nn.Linear(split_h, out_dim)
+
+    def forward(self, x: torch.Tensor, ch2_partner: torch.Tensor = None):
         # Always run probabilistic heads in FP32 to prevent bf16 quantization at high 13C shifts
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            h = self.norm_in(F.relu(self.lin_in(x.float())))
+            x_f = x.float()
+            h = self.norm_in(F.relu(self.lin_in(x_f)))
             for blk in self.blocks:
                 h = blk(h)
             mu = self.mu_out(h)
             raw_var = self.var_fc2(F.relu(self.var_fc1(h)))
             var = F.softplus(raw_var + self.init_var_offset) + self.min_var
             var = torch.clamp(var, min=self.min_var, max=self.max_var)
+
+            if self.ch2_pair_head and ch2_partner is not None:
+                n_tot = x_f.shape[0]
+                partner = ch2_partner.to(device=x_f.device, dtype=torch.long)
+                arange_n = torch.arange(n_tot, device=x_f.device, dtype=torch.long)
+                is_ch2 = (partner != arange_n).unsqueeze(-1)
+                if bool(is_ch2.any()):
+                    x_part = x_f[partner]
+                    mu_part = mu[partner]
+                    var_part = var[partner]
+
+                    x_sym = 0.5 * (x_f + x_part)
+                    x_diff = x_f - x_part
+                    x_asym_mag = torch.sqrt(x_diff * x_diff + 1e-12) - 1e-6
+                    pair_in = torch.cat([x_sym, x_asym_mag], dim=-1)
+
+                    raw_delta = self.split_fc2(F.relu(self.split_norm(self.split_fc1(pair_in))))
+                    delta = F.softplus(raw_delta, beta=5.0)
+
+                    mu_bar = 0.5 * (mu + mu_part)
+                    var_sym = 0.5 * (var + var_part)
+
+                    slot_sign = torch.where(
+                        arange_n < partner,
+                        torch.tensor(-0.5, device=x_f.device, dtype=mu.dtype),
+                        torch.tensor(0.5, device=x_f.device, dtype=mu.dtype),
+                    ).unsqueeze(-1)
+                    mu_ch2 = mu_bar + slot_sign * delta
+
+                    mu = torch.where(is_ch2, mu_ch2, mu)
+                    var = torch.where(is_ch2, var_sym, var)
         return mu, var
 
 
@@ -223,6 +268,7 @@ class SparseNMRMPNN(nn.Module):
         init_var: float = 6.25,
         min_var: float = 0.01,
         max_var: float = 10000.0,
+        ch2_pair_head: bool = False,
         grad_checkpoint: bool = False,
         auto_checkpoint_edges: int = 32768,
         **kwargs,
@@ -240,6 +286,7 @@ class SparseNMRMPNN(nn.Module):
         self.mixture_num_obs_per = int(min(mixture_num_obs_per, mixture_n))
         self.min_var = float(min_var)
         self.max_var = float(max_var)
+        self.ch2_pair_head = bool(ch2_pair_head)
         self.grad_checkpoint = bool(grad_checkpoint)
         self.auto_checkpoint_edges = int(auto_checkpoint_edges)
 
@@ -286,6 +333,7 @@ class SparseNMRMPNN(nn.Module):
                 min_var=min_var,
                 max_var=max_var,
                 dropout=self.dropout,
+                ch2_pair_head=self.ch2_pair_head,
             )
             for _ in range(self.mixture_n)
         ])
@@ -296,10 +344,14 @@ class SparseNMRMPNN(nn.Module):
                 nn.init.xavier_uniform_(m.weight)
                 if m.bias is not None:
                     nn.init.constant_(m.bias, 0.0)
-        # Keep variance head final layer near zero at step 0 so initial variance == init_var
+        # Keep variance head final layer near zero at step 0 so initial variance == init_var,
+        # and initialize CH2 splitting head to a small positive value (~0.04 ppm).
         for h in self.heads:
             nn.init.normal_(h.var_fc2.weight, 0.0, 1e-3)
             nn.init.constant_(h.var_fc2.bias, 0.0)
+            if h.ch2_pair_head:
+                nn.init.normal_(h.split_fc2.weight, 0.0, 1e-3)
+                nn.init.constant_(h.split_fc2.bias, -0.3)
 
     def _build_head_mask(
         self, n_mols: int, mol_idx: torch.Tensor, device: torch.device
@@ -328,6 +380,7 @@ class SparseNMRMPNN(nn.Module):
         edge_attr: torch.Tensor,
         batch_idx: torch.Tensor,
         mol_idx: torch.Tensor = None,
+        ch2_partner: torch.Tensor = None,
     ):
         if node_attr.shape[0] > 1 or not self.training:
             x0 = self.input_norm(node_attr.float()).to(node_attr.dtype)
@@ -363,7 +416,7 @@ class SparseNMRMPNN(nn.Module):
             head_mus = []
             head_vars = []
             for head in self.heads:
-                mu_k, var_k = head(h_fp32)
+                mu_k, var_k = head(h_fp32, ch2_partner=ch2_partner)
                 head_mus.append(mu_k)
                 head_vars.append(var_k)
 
