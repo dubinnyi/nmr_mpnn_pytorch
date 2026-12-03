@@ -503,6 +503,9 @@ def main():
     parser.add_argument("--max_d_nu", type=float, default=None)
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=4321)
+    parser.add_argument("--tag", type=str, default="", help="Optional run tag inserted into checkpoint filenames (e.g. r2clean)")
+    parser.add_argument("--ckpt_dir", type=str, default="", help="Override checkpoints output directory")
+    parser.add_argument("--plots_dir", type=str, default="", help="Override plots output directory")
     parser.add_argument("--no_tqdm", action="store_true")
     parser.add_argument("--smoke_test", "--smoke-test", dest="smoke_test", action="store_true", help="2-batch, 2-epoch end-to-end verification")
     args = parser.parse_args()
@@ -608,17 +611,18 @@ def main():
         net.load_state_dict(sd, strict=True)
         print(f"Loaded pretrained weights from: {args.weights}", flush=True)
 
-    ckpt_dir = os.path.join(root_dir, f"checkpoints_{args.nucleus}")
-    plots_dir = os.path.join(root_dir, f"plots_{args.nucleus}")
+    ckpt_dir = args.ckpt_dir or os.path.join(root_dir, f"checkpoints_{args.nucleus}")
+    plots_dir = args.plots_dir or os.path.join(root_dir, f"plots_{args.nucleus}")
     os.makedirs(ckpt_dir, exist_ok=True)
     os.makedirs(plots_dir, exist_ok=True)
 
     stages = ["warmup", "molcalib"] if args.protocol == "auto" else [args.protocol]
     beta_tag = f"b{str(args.beta).replace('.', 'p')}"
     loss_tag = f"betatnll_nu{args.student_nu:g}".replace(".", "p") if args.loss_type == "beta_t_nll" else "betanll"
+    tag_part = f"_{args.tag}" if args.tag else ""
 
     for stage in stages:
-        stage_name = f"mpnn_{args.nucleus}_{stage}_{loss_tag}_{beta_tag}.{int(time.time() % 1e8):08d}"
+        stage_name = f"mpnn_{args.nucleus}{tag_part}_{stage}_{loss_tag}_{beta_tag}.{int(time.time() % 1e8):08d}"
         prefix = os.path.join(ckpt_dir, stage_name)
         meta_out = {
             "net_name": "SparseNMRMPNN",

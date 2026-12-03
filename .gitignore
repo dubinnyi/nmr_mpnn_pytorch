@@ -7,5 +7,6 @@ data/*.npz
 data/*.pickle
 checkpoints_*/
 plots_*/
+*.best_preds_*.csv
 model/
 logs.*/

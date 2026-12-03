@@ -1,0 +1,120 @@
+{
+  "rule": "MLE(|z|<=10): (p_icc < 0.05) OR (p_max_sidak < 0.005) [joint molecule OR single spectrum]",
+  "p_icc_alpha": 0.05,
+  "p_max_alpha": 0.005,
+  "splits_masked": [
+    "train",
+    "val",
+    "test"
+  ],
+  "unique_molecules": {
+    "total": 33388,
+    "masked_total": 1259,
+    "masked_pct": 3.770815861986342,
+    "masked_icc_only": 1163,
+    "masked_pmax_only": 11,
+    "masked_both": 85,
+    "by_group": {
+      "1H_only": {
+        "M": 7588,
+        "masked": 393,
+        "masked_pct": 5.179230363732209,
+        "pmax_only_added": 1
+      },
+      "13C_only": {
+        "M": 20682,
+        "masked": 742,
+        "masked_pct": 3.5876607678174257,
+        "pmax_only_added": 4
+      },
+      "BOTH": {
+        "M": 5118,
+        "masked": 124,
+        "masked_pct": 2.422821414615084,
+        "pmax_only_added": 6
+      }
+    },
+    "by_split": {
+      "train": {
+        "M": 16641,
+        "masked": 378,
+        "masked_pct": 2.2714981070849105,
+        "pmax_only_added": 5
+      },
+      "val": {
+        "M": 8275,
+        "masked": 438,
+        "masked_pct": 5.293051359516617,
+        "pmax_only_added": 4
+      },
+      "test": {
+        "M": 8472,
+        "masked": 443,
+        "masked_pct": 5.2289896128423035,
+        "pmax_only_added": 2
+      }
+    }
+  },
+  "nuclei": {
+    "1H": {
+      "n_before": 13525,
+      "n_after": 12901,
+      "n_dropped": 624,
+      "dropped_pct": 4.613678373382625,
+      "atoms_labeled_before": 183123,
+      "atoms_labeled_after": 176782,
+      "split_stats": {
+        "train": {
+          "before": 6735,
+          "after": 6521,
+          "dropped": 214,
+          "dropped_pct": 3.17743132887899
+        },
+        "val": {
+          "before": 3354,
+          "after": 3155,
+          "dropped": 199,
+          "dropped_pct": 5.933214072748957
+        },
+        "test": {
+          "before": 3436,
+          "after": 3225,
+          "dropped": 211,
+          "dropped_pct": 6.140861466821886
+        }
+      },
+      "single_pmax_only_added": 0,
+      "dst_npz": "data/dataset_1H_50_25_25_r2clean.npz"
+    },
+    "13C": {
+      "n_before": 33098,
+      "n_after": 31656,
+      "n_dropped": 1442,
+      "dropped_pct": 4.356758716538764,
+      "atoms_labeled_before": 402784,
+      "atoms_labeled_after": 386714,
+      "split_stats": {
+        "train": {
+          "before": 16503,
+          "after": 16048,
+          "dropped": 455,
+          "dropped_pct": 2.757074471308247
+        },
+        "val": {
+          "before": 8154,
+          "after": 7648,
+          "dropped": 506,
+          "dropped_pct": 6.205543291636007
+        },
+        "test": {
+          "before": 8441,
+          "after": 7960,
+          "dropped": 481,
+          "dropped_pct": 5.698376969553371
+        }
+      },
+      "single_pmax_only_added": 1,
+      "dst_npz": "data/dataset_13C_50_25_25_r2clean.npz"
+    }
+  }
+}
