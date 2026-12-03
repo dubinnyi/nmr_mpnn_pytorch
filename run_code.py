@@ -31,6 +31,8 @@ import copy
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 from typing import Optional
 
@@ -657,6 +659,11 @@ def main():
     parser.add_argument("--ckpt_dir", type=str, default="", help="Override checkpoints output directory")
     parser.add_argument("--plots_dir", type=str, default="", help="Override plots output directory")
     parser.add_argument("--no_tqdm", action="store_true")
+    parser.add_argument(
+        "--no_auto_prepare",
+        action="store_true",
+        help="Disable automatic NMRShiftDB2 SDF download and .npz dataset build when default dataset is missing",
+    )
     parser.add_argument("--smoke_test", "--smoke-test", dest="smoke_test", action="store_true", help="2-batch, 2-epoch end-to-end verification")
     args = parser.parse_args()
 
@@ -670,11 +677,36 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     root_dir = os.path.dirname(os.path.abspath(__file__))
-    data_path = args.data or os.path.join(root_dir, "data", f"dataset_{args.nucleus}_50_25_25.npz")
+    default_data_path = os.path.join(root_dir, "data", f"dataset_{args.nucleus}_50_25_25.npz")
+    data_path = args.data or default_data_path
     if not os.path.exists(data_path):
-        raise FileNotFoundError(
-            f"Dataset not found: {data_path}. Run `python3 data/nmrshiftdb2.py` first."
-        )
+        is_default_target = os.path.abspath(data_path) == os.path.abspath(default_data_path)
+        if is_default_target and not args.no_auto_prepare:
+            converter = os.path.join(root_dir, "data", "nmrshiftdb2.py")
+            data_dir = os.path.join(root_dir, "data")
+            print(
+                f"[Auto-Prepare] Dataset not found: {data_path}\n"
+                f"  Downloading NMRShiftDB2 (if missing) and building 50/25/25 sparse datasets via {converter} ...",
+                flush=True,
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    converter,
+                    "--gen_3d",
+                    "--min_signals",
+                    str(args.min_signals),
+                    "--out_dir",
+                    data_dir,
+                    "--tag",
+                    "50_25_25",
+                ],
+                check=True,
+            )
+        if not os.path.exists(data_path):
+            raise FileNotFoundError(
+                f"Dataset not found: {data_path}. Run `python3 data/nmrshiftdb2.py --gen_3d` first."
+            )
 
     ch2_perm = not args.no_ch2_perm
     diastereo_me_pairs = ch2_perm and (not args.no_me_pairs)

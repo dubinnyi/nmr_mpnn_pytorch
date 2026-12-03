@@ -41,8 +41,11 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
+import shutil
+import subprocess
 import sys
 import time
+import urllib.request
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -1543,24 +1546,109 @@ def save_sparse_dataset(
     return summary
 
 
+SDF_URLS = {
+    "nmrshiftdb2withsignals_3d.sd": "https://sourceforge.net/projects/nmrshiftdb2/files/data/nmrshiftdb2withsignals_3d.sd/download",
+    "nmrshiftdb2withsignals.sd": "https://sourceforge.net/projects/nmrshiftdb2/files/data/nmrshiftdb2withsignals.sd/download",
+}
+SDF_MIN_BYTES = {
+    "nmrshiftdb2withsignals_3d.sd": 75_000_000,   # ~89.6 MB full 3D SDF
+    "nmrshiftdb2withsignals.sd": 140_000_000,     # ~151.2 MB full 2D SDF
+}
+
+
+def ensure_sdf_downloaded(
+    filepath: str,
+    url: Optional[str] = None,
+    min_bytes: Optional[int] = None,
+) -> str:
+    """
+    Ensure `filepath` exists locally and is complete. If missing or truncated,
+    invoke `data/download_nmrshiftdb2.sh` (for standard NMRShiftDB2 SDF names)
+    or fall back to wget/curl/urllib from SourceForge, verifying minimum size.
+    """
+    fname = os.path.basename(filepath)
+    if min_bytes is None:
+        min_bytes = SDF_MIN_BYTES.get(fname, 1_000_000)
+
+    if os.path.exists(filepath) and os.path.getsize(filepath) >= min_bytes:
+        return filepath
+
+    target_dir = os.path.dirname(os.path.abspath(filepath))
+    os.makedirs(target_dir, exist_ok=True)
+
+    # Prefer the repository shell downloader script when present
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    dl_script = os.path.join(script_dir, "download_nmrshiftdb2.sh")
+    mode_map = {
+        "nmrshiftdb2withsignals_3d.sd": "3d",
+        "nmrshiftdb2withsignals.sd": "2d",
+    }
+    if url is None and fname in mode_map and os.path.exists(dl_script) and shutil.which("bash"):
+        subprocess.run(["bash", dl_script, mode_map[fname], target_dir], check=True)
+        if os.path.exists(filepath) and os.path.getsize(filepath) >= min_bytes:
+            return filepath
+
+    if url is None:
+        url = SDF_URLS.get(fname)
+    if not url:
+        raise FileNotFoundError(f"SDF file not found and no download URL configured: {filepath}")
+
+    tmp_path = filepath + ".part"
+    print(f"Downloading {filepath} from {url} ...", flush=True)
+    if shutil.which("wget"):
+        subprocess.run(["wget", "-c", "--tries=5", "-O", tmp_path, url], check=True)
+    elif shutil.which("curl"):
+        subprocess.run(["curl", "-fL", "-C", "-", "--retry", "5", "-o", tmp_path, url], check=True)
+    else:
+        req = urllib.request.Request(url, headers={"User-Agent": "Wget/1.21.4", "Accept": "*/*"})
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            total = resp.headers.get("Content-Length")
+            total_bytes = int(total) if total and total.isdigit() else None
+            with open(tmp_path, "wb") as out_f, tqdm(
+                total=total_bytes, unit="B", unit_scale=True, desc=fname
+            ) as pbar:
+                while True:
+                    chunk = resp.read(1024 * 256)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    pbar.update(len(chunk))
+            if total_bytes is not None and os.path.getsize(tmp_path) != total_bytes:
+                raise RuntimeError(
+                    f"Incomplete download: got {os.path.getsize(tmp_path)} of {total_bytes} bytes"
+                )
+
+    if os.path.getsize(tmp_path) < min_bytes:
+        raise RuntimeError(
+            f"Downloaded file looks truncated ({os.path.getsize(tmp_path)} < {min_bytes} bytes): {tmp_path}"
+        )
+    os.replace(tmp_path, filepath)
+    print(f"-> Downloaded: {filepath} ({os.path.getsize(filepath) / (1024 ** 2):.1f} MB)", flush=True)
+    return filepath
+
+
 def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     default_sdf_2d = os.path.join(script_dir, "nmrshiftdb2withsignals.sd")
-    default_sdf_3d = os.path.abspath(
-        os.path.join(script_dir, "..", "..", "NMRshiftdb2-GNN-L1Cm", "nmrshiftdb2", "nmrshiftdb2withsignals_3d.sd")
-    )
+    default_sdf_3d = os.path.join(script_dir, "nmrshiftdb2withsignals_3d.sd")
 
     parser = argparse.ArgumentParser(
-        description="Convert NMRShiftDB2 SDF(s) to O(N) sparse 50/25/25 PyTorch/NumPy datasets."
+        description="Download (if missing) NMRShiftDB2 SDF(s) and convert to O(N) sparse 50/25/25 PyTorch/NumPy datasets."
     )
-    parser.add_argument("--sdf_2d", type=str, default=default_sdf_2d, help="Path to 2D nmrshiftdb2withsignals.sd")
+    parser.add_argument(
+        "--sdf_2d",
+        type=str,
+        default=default_sdf_2d,
+        help="Path to 2D nmrshiftdb2withsignals.sd (auto-downloaded if missing)",
+    )
     parser.add_argument(
         "--sdf_3d",
         type=str,
-        default=default_sdf_3d if os.path.exists(default_sdf_3d) else "",
-        help="Optional read-only path to 3D nmrshiftdb2withsignals_3d.sd (auto-detected if present)",
+        default=default_sdf_3d,
+        help="Path to 3D nmrshiftdb2withsignals_3d.sd (auto-downloaded if missing)",
     )
-    parser.add_argument("--no_3d_sdf", action="store_true", help="Do not use 3D SDF source even if present")
+    parser.add_argument("--no_download", action="store_true", help="Do not auto-download missing SDF files")
+    parser.add_argument("--no_3d_sdf", action="store_true", help="Do not download or use 3D SDF source")
     parser.add_argument("--gen_3d", action="store_true", help="Generate 3D conformers via ETKDGv3 for 2D-only molecules")
     parser.add_argument(
         "--elements",
@@ -1591,47 +1679,53 @@ def main():
     records_13c: List[dict] = []
     records_1h: List[dict] = []
 
-    if (not args.no_3d_sdf) and args.sdf_3d and os.path.exists(args.sdf_3d):
-        _stream_sdf_source(
-            sdf_path=args.sdf_3d,
-            source_tag="sdf3d",
-            allowed_atomic_nums=allowed_elems,
-            max_n=args.max_n,
-            min_signals=args.min_signals,
-            all_spectra=not args.first_spectrum_only,
-            gen_3d=args.gen_3d,
-            r_cut=args.r_cut,
-            max_spatial_neighbors=args.max_spatial_neighbors,
-            seed=args.seed,
-            stats=stats,
-            seen_sig_13c=seen_sig_13c,
-            seen_sig_1h=seen_sig_1h,
-            records_13c=records_13c,
-            records_1h=records_1h,
-            audit_samples=audit_samples,
-            workers=args.workers,
-        )
+    if (not args.no_3d_sdf) and args.sdf_3d:
+        if not args.no_download:
+            ensure_sdf_downloaded(args.sdf_3d)
+        if os.path.exists(args.sdf_3d):
+            _stream_sdf_source(
+                sdf_path=args.sdf_3d,
+                source_tag="sdf3d",
+                allowed_atomic_nums=allowed_elems,
+                max_n=args.max_n,
+                min_signals=args.min_signals,
+                all_spectra=not args.first_spectrum_only,
+                gen_3d=args.gen_3d,
+                r_cut=args.r_cut,
+                max_spatial_neighbors=args.max_spatial_neighbors,
+                seed=args.seed,
+                stats=stats,
+                seen_sig_13c=seen_sig_13c,
+                seen_sig_1h=seen_sig_1h,
+                records_13c=records_13c,
+                records_1h=records_1h,
+                audit_samples=audit_samples,
+                workers=args.workers,
+            )
 
-    if args.sdf_2d and os.path.exists(args.sdf_2d):
-        _stream_sdf_source(
-            sdf_path=args.sdf_2d,
-            source_tag="sdf2d",
-            allowed_atomic_nums=allowed_elems,
-            max_n=args.max_n,
-            min_signals=args.min_signals,
-            all_spectra=not args.first_spectrum_only,
-            gen_3d=args.gen_3d,
-            r_cut=args.r_cut,
-            max_spatial_neighbors=args.max_spatial_neighbors,
-            seed=args.seed,
-            stats=stats,
-            seen_sig_13c=seen_sig_13c,
-            seen_sig_1h=seen_sig_1h,
-            records_13c=records_13c,
-            records_1h=records_1h,
-            audit_samples=audit_samples,
-            workers=args.workers,
-        )
+    if args.sdf_2d:
+        if not args.no_download:
+            ensure_sdf_downloaded(args.sdf_2d)
+        if os.path.exists(args.sdf_2d):
+            _stream_sdf_source(
+                sdf_path=args.sdf_2d,
+                source_tag="sdf2d",
+                allowed_atomic_nums=allowed_elems,
+                max_n=args.max_n,
+                min_signals=args.min_signals,
+                all_spectra=not args.first_spectrum_only,
+                gen_3d=args.gen_3d,
+                r_cut=args.r_cut,
+                max_spatial_neighbors=args.max_spatial_neighbors,
+                seed=args.seed,
+                stats=stats,
+                seen_sig_13c=seen_sig_13c,
+                seen_sig_1h=seen_sig_1h,
+                records_13c=records_13c,
+                records_1h=records_1h,
+                audit_samples=audit_samples,
+                workers=args.workers,
+            )
 
     extra_meta = {
         "elements_preset": args.elements,
