@@ -1,5 +1,5 @@
 {
-  "elapsed_sec": 334.88,
+  "elapsed_sec": 339.52,
   "args": {
     "sdf_2d": "/home/maxim/Article/Yamp_Henlea/Peak300_Article-2/nmr_mpnn_pytorch/data/nmrshiftdb2withsignals.sd",
     "sdf_3d": "/home/maxim/Article/Yamp_Henlea/Peak300_Article-2/NMRshiftdb2-GNN-L1Cm/nmrshiftdb2/nmrshiftdb2withsignals_3d.sd",
@@ -81,10 +81,15 @@
   },
   "summary_13C": {
     "nucleus": "13C",
+    "v4_features": true,
     "n_mols": 33098,
     "n_nodes_total": 1067996,
     "n_edges_total": 21273870,
     "n_labeled_atoms": 402784,
+    "n_effective_sym_signals": 362834.0,
+    "n_tier1_paired_labeled_atoms": 12358,
+    "n_tier1_me_pair_labeled_atoms": 12358,
+    "n_tier2_eligible_atoms": 390426,
     "node_dim": 146,
     "edge_dim": 27,
     "max_atoms_in_dataset": 354,
@@ -119,10 +124,15 @@
   },
   "summary_1H": {
     "nucleus": "1H",
+    "v4_features": true,
     "n_mols": 13525,
     "n_nodes_total": 554844,
     "n_edges_total": 12080536,
     "n_labeled_atoms": 183123,
+    "n_effective_sym_signals": 109480.0,
+    "n_tier1_paired_labeled_atoms": 63431,
+    "n_tier1_me_pair_labeled_atoms": 12651,
+    "n_tier2_eligible_atoms": 163958,
     "node_dim": 146,
     "edge_dim": 27,
     "max_atoms_in_dataset": 302,

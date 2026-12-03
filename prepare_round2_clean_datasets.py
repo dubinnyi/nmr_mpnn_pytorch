@@ -46,6 +46,17 @@ def filter_csr_npz(src_npz: str, dst_npz: str, keep_mol_indices: np.ndarray, fil
     mask = np.empty(tot_nodes, dtype=arrays["mask"].dtype)
     ch2_partner = np.empty(tot_nodes, dtype=arrays["ch2_partner"].dtype)
 
+    # Preserve optional GNN v4 per-atom CSR arrays when present in src_npz
+    opt_node_keys = [
+        k for k in ("sym_weight", "ch2_partner_ch2only", "pair_pool_idx", "perm_bucket", "perm_unit")
+        if k in arrays
+    ]
+    opt_node_bufs = {}
+    for k in opt_node_keys:
+        src_arr = arrays[k]
+        shape = (tot_nodes,) + src_arr.shape[1:]
+        opt_node_bufs[k] = np.empty(shape, dtype=src_arr.dtype)
+
     edge_attr = np.empty((tot_edges, arrays["edge_attr"].shape[1]), dtype=arrays["edge_attr"].dtype)
     src = np.empty(tot_edges, dtype=arrays["src"].dtype)
     dst = np.empty(tot_edges, dtype=arrays["dst"].dtype)
@@ -59,6 +70,8 @@ def filter_csr_npz(src_npz: str, dst_npz: str, keep_mol_indices: np.ndarray, fil
         shift[no : no + dn] = arrays["shift"][n0:n1]
         mask[no : no + dn] = arrays["mask"][n0:n1]
         ch2_partner[no : no + dn] = arrays["ch2_partner"][n0:n1]
+        for k in opt_node_keys:
+            opt_node_bufs[k][no : no + dn] = arrays[k][n0:n1]
         no += dn
 
         e0, e1 = int(e_csum[idx]), int(e_csum[idx + 1])
@@ -91,6 +104,7 @@ def filter_csr_npz(src_npz: str, dst_npz: str, keep_mol_indices: np.ndarray, fil
         "orig_mol_idx": keep_idx,
         "meta_json": np.array(json.dumps(meta)),
     }
+    out.update(opt_node_bufs)
     os.makedirs(os.path.dirname(os.path.abspath(dst_npz)), exist_ok=True)
     np.savez_compressed(dst_npz, **out)
 

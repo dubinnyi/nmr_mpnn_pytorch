@@ -71,7 +71,13 @@ def eval_ckpt_on_full_npz(
     net.load_state_dict(sd, strict=True)
     net.eval()
 
-    ds_train, ds_val, ds_test, _ = load_3way_datasets(full_npz, min_signals=meta["args"].get("min_signals", 5))
+    ds_train, ds_val, ds_test, _ = load_3way_datasets(
+        full_npz,
+        min_signals=meta["args"].get("min_signals", 5),
+        sym_weight=bool(meta.get("sym_weight", False)),
+        include_me_pairs=bool(meta.get("diastereo_me_pairs", False)),
+        return_perm_buckets=bool(meta.get("tier2_perm_enabled", False)),
+    )
     min_std_ppm = meta["net_params"]["min_var"] ** 0.5
     cm_norm = meta.get("cm_norm", "L2")
     lam = float(meta.get("lambda_penalty", 0.2 if nuc == "13C" else 5.0))

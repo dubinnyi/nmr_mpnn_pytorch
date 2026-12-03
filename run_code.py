@@ -1,24 +1,36 @@
 """
 Training & evaluation pipeline for O(N) SparseNMRMPNN with Beta-Student-t-NLL / Beta-NLL.
 
-Implements full parity with GNN v3 (`NMRshiftdb2-GNN-L1Cm`, commit e1ce1b4 / exp_50_25_25_v3):
+Implements full parity with GNN v4 (`NMRshiftdb2-GNN-L1Cm`, commits dac2fbef / 8a3d395a /
+61e0be03 / exp_50_25_25_v4), while remaining strictly sparse O(N) for protein scalability:
   - Deterministic 50 / 25 / 25 train / val / test split (exact MD5 SMILES hash parity);
   - Two-stage training protocol: `warmup` -> `molcalib` (or `--protocol auto`);
   - Default `--loss beta_t_nll --student_nu 3.0 --beta 0.5` (variance-matched Student-t NLL)
     or `--loss beta_nll` (Gaussian);
-  - Sparse permutation-invariant CH2 pair `(mu_bar, Delta >= 0)` readout head on 1H
-    (automatically leaving stereospecific protein atoms `ch2_partner[i]==i` untouched);
-  - Exact unweighted NLL (`beta=0.0`) validation + calibrated z-score (`rel_d_nu_cal`,
-    `min_te_nu=1.5`, `df_patience=3`, `patience=15`, base-guard) Student-t EarlyStopping;
+  - 1/n symmetry-equivalence signal weighting (`--no_sym_weight` to disable) so chemically
+    equivalent atoms sharing one NMR signal (CH3, t-Bu, symmetric phenyl, etc.) carry total
+    weight 1.0 instead of n;
+  - Tier-1 sparse permutation-invariant `(mu_bar, Delta >= 0)` pair readout + PIL for BOTH
+    diastereotopic CH2 protons AND diastereotopic methyl pairs (`i-Pr`, `gem-diMe`, `-NMe2`)
+    on both 1H (with 3H pooling) and 13C (automatically leaving stereospecific protein atoms
+    `ch2_partner[i] == i` untouched);
+  - Tier-2 Variant B cycle-decomposed permutation-mixture EM (`CyclePermutationMixture`)
+    over chemically plausible intra-molecular buckets with bounded EMA EM priors
+    `eps_c in [0.01, 0.35]`, warmup auto-gate (`ep >= 8 & val_sc_cal <= 1.25`), stage
+    handoff into `molcalib`, strict-identity Val/Test evaluation, and 3-panel swap reports;
+  - Exact unweighted NLL (`beta=0.0`, strict identity) validation + calibrated z-score
+    (`rel_d_nu_cal`, `min_te_nu=1.5`, `df_patience=3`, `patience=15`, base-guard) Student-t
+    EarlyStopping;
   - AMP `bfloat16` backbone + forced `float32` probabilistic heads/loss + NaN rollback;
   - Final held-out test set evaluation with full error, uncertainty decomposition,
-    coverage, Spearman correlation, rejection curves, CSVs, and Z-score/Sigma plots.
+    coverage, Spearman correlation, rejection curves, CSVs, Z-score/Sigma & Tier-2 plots.
 """
 
 import argparse
 import copy
 import json
 import os
+import re
 import time
 from typing import Optional
 
@@ -34,11 +46,14 @@ from losses import (
     BetaNLLLoss,
     BetaStudentTNLLCalibrationLoss,
     BetaStudentTNLLLoss,
+    CyclePermutationMixture,
+    get_perm_bucket_names,
 )
 from metrics import (
     EarlyStopping,
     compute_and_append_epoch_metrics,
     compute_split_metrics,
+    evaluate_and_plot_tier2_swaps_df,
     save_zscore_and_stats_plots,
 )
 from model import SparseNMRMPNN
@@ -90,10 +105,12 @@ def run_epoch(
                 batch_dev["batch_idx"],
                 mol_idx=batch_dev["mol_idx"],
                 ch2_partner=batch_dev["ch2_partner"],
+                pair_pool_idx=batch_dev.get("pair_pool_idx", None),
             )
 
             loss = nll = penalty = None
             if criterion is not None:
+                use_t2 = getattr(criterion, "tier2_perm", None) is not None
                 loss, nll, penalty = criterion(
                     pred,
                     batch_dev["shift"],
@@ -103,33 +120,39 @@ def run_epoch(
                     ch2_partner=batch_dev["ch2_partner"]
                     if getattr(criterion, "ch2_perm_invariant", False)
                     else None,
+                    perm_bucket=batch_dev.get("perm_bucket", None) if use_t2 else None,
+                    perm_unit=batch_dev.get("perm_unit", None) if use_t2 else None,
+                    n_nodes=batch_dev.get("n_nodes", None) if use_t2 else None,
                 )
 
         if return_df:
-            mask_flat = batch["mask"].squeeze(-1).numpy() > 0.5
+            mask_vals = batch["mask"].squeeze(-1).numpy()
+            mask_flat = mask_vals > 0.0
             if np.any(mask_flat):
                 batch_idx_np = batch["batch_idx"].numpy()
                 n_nodes_np = batch["n_nodes"].numpy()
                 node_starts = np.concatenate([[0], np.cumsum(n_nodes_np[:-1])])
                 local_partner = batch["ch2_partner"].numpy() - node_starts[batch_idx_np]
 
-                df_chunks.append(
-                    pd.DataFrame(
-                        {
-                            "pred_mu": pred["mu"].squeeze(-1).float().detach().cpu().numpy()[mask_flat],
-                            "pred_std": pred["std"].squeeze(-1).float().detach().cpu().numpy()[mask_flat],
-                            "pred_std_alea": pred["std_alea"].squeeze(-1).float().detach().cpu().numpy()[mask_flat],
-                            "pred_std_epi": pred["std_epi"].squeeze(-1).float().detach().cpu().numpy()[mask_flat],
-                            "value": batch["shift"].squeeze(-1).numpy()[mask_flat],
-                            "m_pos": (batch_idx_np + mol_offset)[mask_flat],
-                            "mol_idx": batch["mol_idx"].numpy()[batch_idx_np][mask_flat],
-                            "atom_idx": batch["atom_idx"].numpy()[mask_flat],
-                            "ch2_partner": local_partner[mask_flat],
-                            "nuc": nucleus,
-                            "nuc_i": 0,
-                        }
-                    )
-                )
+                cols = {
+                    "pred_mu": pred["mu"].squeeze(-1).float().detach().cpu().numpy()[mask_flat],
+                    "pred_std": pred["std"].squeeze(-1).float().detach().cpu().numpy()[mask_flat],
+                    "pred_std_alea": pred["std_alea"].squeeze(-1).float().detach().cpu().numpy()[mask_flat],
+                    "pred_std_epi": pred["std_epi"].squeeze(-1).float().detach().cpu().numpy()[mask_flat],
+                    "value": batch["shift"].squeeze(-1).numpy()[mask_flat],
+                    "sym_weight": mask_vals[mask_flat].astype(np.float64),
+                    "m_pos": (batch_idx_np + mol_offset)[mask_flat],
+                    "mol_idx": batch["mol_idx"].numpy()[batch_idx_np][mask_flat],
+                    "atom_idx": batch["atom_idx"].numpy()[mask_flat],
+                    "ch2_partner": local_partner[mask_flat],
+                    "nuc": nucleus,
+                    "nuc_i": 0,
+                }
+                if "perm_bucket" in batch:
+                    cols["perm_bucket"] = batch["perm_bucket"].numpy()[mask_flat]
+                if "perm_unit" in batch:
+                    cols["perm_unit"] = batch["perm_unit"].numpy()[mask_flat]
+                df_chunks.append(pd.DataFrame(cols))
             mol_offset += int(batch["num_graphs"])
 
         obs_points = float(batch["mask"].sum().item())
@@ -176,7 +199,8 @@ def run_epoch(
             else pd.DataFrame(
                 columns=[
                     "pred_mu", "pred_std", "pred_std_alea", "pred_std_epi",
-                    "value", "m_pos", "mol_idx", "atom_idx", "ch2_partner", "nuc", "nuc_i",
+                    "value", "sym_weight", "m_pos", "mol_idx", "atom_idx",
+                    "ch2_partner", "perm_bucket", "perm_unit", "nuc", "nuc_i",
                 ]
             )
         )
@@ -198,10 +222,43 @@ def train_stage(
     min_std_ppm: float,
     lambda_penalty: float,
     cm_norm: str,
+    sym_weight: bool = True,
+    diastereo_me_pairs: bool = True,
+    tier2_perm_enabled: bool = True,
+    carried_tier2_state: Optional[dict] = None,
 ):
     t_stage_start = time.time()
     ch2_perm = not args.no_ch2_perm
     eff_student_nu = float(args.student_nu) if args.loss_type == "beta_t_nll" else None
+
+    # Instantiate Tier-2 Cycle-Decomposed Permutation-Mixture manager (Variant B by default).
+    # - warmup: starts inactive, auto-gates ON once ep >= warmup_min_epoch & val_sc_cal <= warmup_max_scale.
+    # - molcalib: starts ACTIVE from epoch 0, inheriting learned per-bucket eps_c from warmup.
+    tier2_perm: Optional[CyclePermutationMixture] = None
+    if tier2_perm_enabled:
+        t2_warmup_min_ep = 0 if args.smoke_test else int(args.tier2_warmup_min_epoch)
+        t2_warmup_max_sc = 1e6 if args.smoke_test else float(args.tier2_warmup_max_scale)
+        t2_min_groups = 2 if args.smoke_test else 20
+        tier2_perm = CyclePermutationMixture(
+            nucleus=args.nucleus,
+            bucket_names=get_perm_bucket_names(args.nucleus),
+            init_eps=float(args.tier2_init_eps),
+            min_eps=float(args.tier2_min_eps),
+            max_eps=float(args.tier2_max_eps),
+            ema_alpha=0.20,
+            min_groups_for_em=t2_min_groups,
+            active=(stage == "molcalib"),
+            warmup_min_epoch=t2_warmup_min_ep,
+            warmup_max_scale=t2_warmup_max_sc,
+            em_enabled=(not bool(args.tier2_no_em)),
+        )
+        if stage == "molcalib" and isinstance(carried_tier2_state, dict):
+            tier2_perm.load_eps_dict(carried_tier2_state.get("eps_by_bucket", {}))
+            print(
+                "  [Tier2 PermMix] Inherited learned eps_by_bucket from previous stage "
+                "(active=True from epoch 0 of molcalib).",
+                flush=True,
+            )
 
     if stage == "molcalib":
         lr = args.lr if args.lr is not None else 3e-5
@@ -211,20 +268,24 @@ def train_stage(
         if args.loss_type == "beta_t_nll":
             criterion = BetaStudentTNLLCalibrationLoss(
                 nu=eff_student_nu, beta=args.beta, min_var=net_params["min_var"],
-                lambda_penalty=lambda_penalty, cm_norm=cm_norm, ch2_perm_invariant=ch2_perm,
+                lambda_penalty=lambda_penalty, cm_norm=cm_norm,
+                ch2_perm_invariant=ch2_perm, tier2_perm=tier2_perm,
             )
             val_criterion = BetaStudentTNLLCalibrationLoss(
                 nu=eff_student_nu, beta=0.0, min_var=net_params["min_var"],
-                lambda_penalty=lambda_penalty, cm_norm=cm_norm, ch2_perm_invariant=ch2_perm,
+                lambda_penalty=lambda_penalty, cm_norm=cm_norm,
+                ch2_perm_invariant=ch2_perm, tier2_perm=None,
             )
         else:
             criterion = BetaNLLCalibrationLoss(
                 beta=args.beta, min_var=net_params["min_var"],
-                lambda_penalty=lambda_penalty, cm_norm=cm_norm, ch2_perm_invariant=ch2_perm,
+                lambda_penalty=lambda_penalty, cm_norm=cm_norm,
+                ch2_perm_invariant=ch2_perm, tier2_perm=tier2_perm,
             )
             val_criterion = BetaNLLCalibrationLoss(
                 beta=0.0, min_var=net_params["min_var"],
-                lambda_penalty=lambda_penalty, cm_norm=cm_norm, ch2_perm_invariant=ch2_perm,
+                lambda_penalty=lambda_penalty, cm_norm=cm_norm,
+                ch2_perm_invariant=ch2_perm, tier2_perm=None,
             )
     else:
         lr = args.lr if args.lr is not None else 5e-4
@@ -234,18 +295,20 @@ def train_stage(
         if args.loss_type == "beta_t_nll":
             criterion = BetaStudentTNLLLoss(
                 nu=eff_student_nu, beta=args.beta, min_var=net_params["min_var"],
-                ch2_perm_invariant=ch2_perm,
+                ch2_perm_invariant=ch2_perm, tier2_perm=tier2_perm,
             )
             val_criterion = BetaStudentTNLLLoss(
                 nu=eff_student_nu, beta=0.0, min_var=net_params["min_var"],
-                ch2_perm_invariant=ch2_perm,
+                ch2_perm_invariant=ch2_perm, tier2_perm=None,
             )
         else:
             criterion = BetaNLLLoss(
-                beta=args.beta, min_var=net_params["min_var"], ch2_perm_invariant=ch2_perm,
+                beta=args.beta, min_var=net_params["min_var"],
+                ch2_perm_invariant=ch2_perm, tier2_perm=tier2_perm,
             )
             val_criterion = BetaNLLLoss(
-                beta=0.0, min_var=net_params["min_var"], ch2_perm_invariant=ch2_perm,
+                beta=0.0, min_var=net_params["min_var"],
+                ch2_perm_invariant=ch2_perm, tier2_perm=None,
             )
 
     if args.smoke_test:
@@ -256,16 +319,38 @@ def train_stage(
         None if args.max_d_nu is not None else default_rel_d_nu
     )
 
-    print("\n" + "=" * 78)
+    t1_me_tag = "+MePairs" if diastereo_me_pairs else ""
+    tier1_str = (
+        f"PAIR(mu,Delta){t1_me_tag}+PIL"
+        if net_params["ch2_pair_head"]
+        else (f"PIL{t1_me_tag}" if ch2_perm else "OFF")
+    )
+    sym_w_str = "1/n" if sym_weight else "OFF"
+    if tier2_perm is not None:
+        t2_mode = (
+            f"EM[{tier2_perm.min_eps:.2f},{tier2_perm.max_eps:.2f}]"
+            if tier2_perm.em_enabled
+            else f"fixed({tier2_perm.init_eps:.2f})"
+        )
+        t2_gate = (
+            "ep0(inherited)"
+            if stage == "molcalib"
+            else f"gate(ep>={tier2_perm.warmup_min_epoch}&sc<={tier2_perm.warmup_max_scale:g})"
+        )
+        tier2_str = f"{t2_mode},{t2_gate}"
+    else:
+        tier2_str = "OFF"
+
+    print("\n" + "=" * 86)
     print(
         f"STAGE: {stage.upper()} | nuc={args.nucleus} | loss={args.loss_type} "
-        f"(nu={eff_student_nu}, beta={args.beta}) | ch2_pair_head={net_params['ch2_pair_head']} | "
-        f"ch2_perm={ch2_perm} | lr={lr} | wd={args.weight_decay} | "
+        f"(nu={eff_student_nu}, beta={args.beta}) | sym_w={sym_w_str} | "
+        f"tier1={tier1_str} | tier2={tier2_str} | lr={lr} | wd={args.weight_decay} | "
         f"cm_norm={cm_norm} (lambda={lambda_penalty if stage == 'molcalib' else 0.0}) | "
         f"min_ep={min_epochs}, pat={args.patience}, df_pat={args.df_patience}, "
         f"max_rel_d_nu_cal={max_rel_d_nu}, min_te_nu={args.min_te_nu}"
     )
-    print("=" * 78)
+    print("=" * 86, flush=True)
 
     optimizer = torch.optim.Adam(
         net.parameters(), lr=lr, weight_decay=args.weight_decay, eps=1e-8
@@ -288,11 +373,16 @@ def train_stage(
     )
 
     last_good_state = copy.deepcopy(net.state_dict())
+    best_tier2_eps = tier2_perm.eps_by_bucket.copy() if tier2_perm is not None else None
     metrics_csv_path = f"{checkpoint_prefix}_metrics.csv"
+    perm_history_csv = f"{checkpoint_prefix}_perm_history.csv" if tier2_perm is not None else None
     epochs_run = 0
 
     for epoch_i in range(max_epochs):
         epochs_run = epoch_i + 1
+        if tier2_perm is not None:
+            tier2_perm.reset_epoch_stats()
+
         net.train()
         train_res = run_epoch(
             net, optimizer, criterion, dl_train, device,
@@ -318,6 +408,11 @@ def train_stage(
 
         last_good_state = copy.deepcopy(net.state_dict())
 
+        # Tier-2 Variant B bounded EMA EM update at the end of each active training epoch
+        if tier2_perm is not None and tier2_perm.active:
+            tier2_perm.end_epoch_em_update(epoch_i, history_csv_path=perm_history_csv)
+
+        metrics_row = None
         if epoch_i % args.eval_every == 0:
             net.eval()
             with torch.no_grad():
@@ -362,8 +457,31 @@ def train_stage(
                     ch2_perm_invariant=ch2_perm,
                     student_nu=eff_student_nu,
                 )
+                if tier2_perm is not None:
+                    evaluate_and_plot_tier2_swaps_df(
+                        tr_eval_res["pred_df"],
+                        val_res["pred_df"],
+                        tier2_perm=tier2_perm,
+                        out_png_path=os.path.join(plots_dir, f"{stage_name}.perm.{epoch_i:08d}.png"),
+                        out_csv_path=f"{checkpoint_prefix}.{epoch_i:08d}_perm_summary.csv",
+                        std_reg=min_std_ppm,
+                        apply_cm=(stage == "molcalib"),
+                        student_nu=eff_student_nu,
+                        title_label=f"{stage_name}.ep{epoch_i}",
+                        history_csv_path=perm_history_csv,
+                    )
 
+            prev_best_epoch = early_stopping.best_epoch
+            prev_best_loss = early_stopping.best_loss
             early_stopping(val_loss=val_loss, model=net, epoch_i=epoch_i, metrics_row=metrics_row)
+            if tier2_perm is not None and (
+                prev_best_loss is None or early_stopping.best_epoch != prev_best_epoch
+            ):
+                best_tier2_eps = tier2_perm.eps_by_bucket.copy()
+
+        # Tier-2 Warmup Auto-Gate: activate once coarse convergence is reached
+        if tier2_perm is not None and (not tier2_perm.active) and metrics_row is not None:
+            tier2_perm.maybe_activate_warmup(epoch_i, metrics_row.get("te_sc_cal", np.nan), stage=stage)
 
         scheduler.step()
 
@@ -379,6 +497,8 @@ def train_stage(
             flush=True,
         )
         net.load_state_dict(early_stopping.best_state)
+        if tier2_perm is not None and best_tier2_eps is not None:
+            tier2_perm.eps_by_bucket = best_tier2_eps.copy()
 
     best_state_path = f"{checkpoint_prefix}.best.state"
     os.makedirs(os.path.dirname(os.path.abspath(best_state_path)), exist_ok=True)
@@ -400,12 +520,17 @@ def train_stage(
         )
 
     stage_elapsed = time.time() - t_stage_start
+    tier2_state_out = tier2_perm.to_dict() if tier2_perm is not None else None
     final_summary = {
         "stage": stage,
         "loss_type": args.loss_type,
         "student_nu": eff_student_nu,
         "beta": args.beta,
+        "sym_weight": sym_weight,
+        "diastereo_me_pairs": diastereo_me_pairs,
         "ch2_pair_head": net_params["ch2_pair_head"],
+        "tier2_perm_enabled": tier2_perm is not None,
+        "tier2_perm_state": tier2_state_out,
         "epochs_run": epochs_run,
         "elapsed_min": round(stage_elapsed / 60.0, 2),
         "best_epoch": early_stopping.best_epoch,
@@ -426,11 +551,11 @@ def train_stage(
         ),
     }
 
+    stage_name = os.path.basename(checkpoint_prefix)
     if not args.smoke_test:
         tr_best["pred_df"].to_csv(f"{checkpoint_prefix}.best_preds_train.csv", index=False)
         val_best["pred_df"].to_csv(f"{checkpoint_prefix}.best_preds_val.csv", index=False)
         te_best["pred_df"].to_csv(f"{checkpoint_prefix}.best_preds_test.csv", index=False)
-        stage_name = os.path.basename(checkpoint_prefix)
         save_zscore_and_stats_plots(
             tr_best["pred_df"],
             te_best["pred_df"],
@@ -443,13 +568,28 @@ def train_stage(
             student_nu=eff_student_nu,
         )
 
+    if tier2_perm is not None:
+        evaluate_and_plot_tier2_swaps_df(
+            tr_best["pred_df"],
+            te_best["pred_df"],
+            tier2_perm=tier2_perm,
+            out_png_path=os.path.join(plots_dir, f"{stage_name}.perm.best.png"),
+            out_csv_path=f"{checkpoint_prefix}.best_perm_summary.csv",
+            std_reg=min_std_ppm,
+            apply_cm=(stage == "molcalib"),
+            student_nu=eff_student_nu,
+            title_label=f"{stage_name}.best (Test)",
+            history_csv_path=perm_history_csv,
+        )
+
     with open(f"{checkpoint_prefix}.summary.json", "w") as f:
         json.dump(final_summary, f, indent=2)
 
     t_m = final_summary["test"]
     print(
         f"\n[HELD-OUT TEST | {stage.upper()} | {args.nucleus} | {final_summary['elapsed_min']:.1f} min] "
-        f"MAE={t_m['mae']:.4f}, MAE_cal={t_m['mae_cal']:.4f}, RMSE_cal={t_m['rmse_cal']:.4f}, "
+        f"MAE={t_m['mae']:.4f}, MAE_cal={t_m['mae_cal']:.4f} (atom={t_m['mae_cal_atom']:.4f}), "
+        f"RMSE_cal={t_m['rmse_cal']:.4f}, "
         f"NLL_g={t_m['nll_cal_gauss']:.4f}, NLL_t={t_m['nll_cal_t']:.4f}, "
         f"sig={t_m['std_mean']:.4f} (alea={t_m['std_alea_mean']:.4f}, epi={t_m['std_epi_mean']:.4f}), "
         f"cov68c={100*t_m['cov68_cal']:.2f}%, cov95c={100*t_m['cov95_cal']:.2f}%, "
@@ -457,16 +597,16 @@ def train_stage(
         f"rej(0/5/20/50%)={t_m['mae_rej00']:.3f}/{t_m['mae_rej05']:.3f}/{t_m['mae_rej20']:.3f}/{t_m['mae_rej50']:.3f}",
         flush=True,
     )
-    return best_state_path, final_summary
+    return best_state_path, final_summary, tier2_state_out
 
 
 def main():
-    parser = argparse.ArgumentParser(description="O(N) SparseNMRMPNN Beta-Student-t-NLL Training Pipeline")
+    parser = argparse.ArgumentParser(description="O(N) SparseNMRMPNN Beta-Student-t-NLL v4 Training Pipeline")
     parser.add_argument("--nucleus", type=str, choices=["13C", "1H"], default="13C")
     parser.add_argument("--data", type=str, default="", help="Path to sparse .npz dataset")
     parser.add_argument("--protocol", type=str, choices=["warmup", "molcalib", "auto"], default="auto")
     parser.add_argument("--loss", "--loss_type", dest="loss_type", type=str, choices=["beta_t_nll", "beta_nll"], default="beta_t_nll")
-    parser.add_argument("--student_nu", type=float, default=3.0, help="Student-t df nu > 2.0 (default: 3.0, matches GNN v3)")
+    parser.add_argument("--student_nu", type=float, default=3.0, help="Student-t df nu > 2.0 (default: 3.0, matches GNN v4)")
     parser.add_argument("--weights", type=str, default="", help="Pretrained checkpoint .state path")
     parser.add_argument("--beta", type=float, default=0.5, help="Beta-NLL exponent in [0, 1] (default: 0.5)")
     parser.add_argument("--node_dim", type=int, default=256, help="Core GNN hidden dimension (default: 256)")
@@ -490,8 +630,18 @@ def main():
     cm_group.add_argument("--L1Cm", action="store_true")
     cm_group.add_argument("--L2Cm", action="store_true")
     parser.add_argument("--lambda_penalty", type=float, default=None)
-    parser.add_argument("--no_ch2_perm", action="store_true")
-    parser.add_argument("--no_ch2_pair_head", action="store_true")
+    # GNN v4 symmetry weighting, Tier-1 diastereotopic pairs, and Tier-2 cycle permutation-mixture flags
+    parser.add_argument("--no_ch2_perm", action="store_true", help="Disable Tier-1 permutation-invariant loss/alignment")
+    parser.add_argument("--no_ch2_pair_head", action="store_true", help="Disable Tier-1 (mu_bar, Delta>=0) pair readout head")
+    parser.add_argument("--no_me_pairs", action="store_true", help="Disable Tier-1 diastereotopic methyl pairs (keep CH2 only)")
+    parser.add_argument("--no_sym_weight", action="store_true", help="Disable 1/n symmetry-equivalence signal weighting")
+    parser.add_argument("--no_tier2_perm", action="store_true", help="Disable Tier-2 cycle-decomposed permutation-mixture EM")
+    parser.add_argument("--tier2_init_eps", type=float, default=0.05, help="Initial per-bucket Tier-2 swap prior eps_0 (default: 0.05)")
+    parser.add_argument("--tier2_min_eps", type=float, default=0.01, help="Lower EM clamp for Tier-2 eps_c (default: 0.01)")
+    parser.add_argument("--tier2_max_eps", type=float, default=0.35, help="Upper EM clamp for Tier-2 eps_c (default: 0.35)")
+    parser.add_argument("--tier2_no_em", action="store_true", help="Freeze Tier-2 priors at --tier2_init_eps (disable EMA EM updates)")
+    parser.add_argument("--tier2_warmup_min_epoch", type=int, default=8, help="Min warmup epoch before Tier-2 auto-gate (default: 8)")
+    parser.add_argument("--tier2_warmup_max_scale", type=float, default=1.25, help="Max val_sc_cal for Tier-2 warmup auto-gate (default: 1.25)")
     parser.add_argument("--max_epochs", type=int, default=300)
     parser.add_argument("--min_epochs", type=int, default=None)
     parser.add_argument("--eval_every", type=int, default=1)
@@ -503,7 +653,7 @@ def main():
     parser.add_argument("--max_d_nu", type=float, default=None)
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=4321)
-    parser.add_argument("--tag", type=str, default="", help="Optional run tag inserted into checkpoint filenames (e.g. r2clean)")
+    parser.add_argument("--tag", type=str, default="", help="Optional run tag inserted into checkpoint filenames (e.g. v4_r2clean)")
     parser.add_argument("--ckpt_dir", type=str, default="", help="Override checkpoints output directory")
     parser.add_argument("--plots_dir", type=str, default="", help="Override plots output directory")
     parser.add_argument("--no_tqdm", action="store_true")
@@ -526,7 +676,21 @@ def main():
             f"Dataset not found: {data_path}. Run `python3 data/nmrshiftdb2.py` first."
         )
 
-    ds_train, ds_val, ds_test, ds_meta = load_3way_datasets(data_path, min_signals=args.min_signals)
+    ch2_perm = not args.no_ch2_perm
+    diastereo_me_pairs = ch2_perm and (not args.no_me_pairs)
+    ch2_pair_head = ch2_perm and (not args.no_ch2_pair_head) and (
+        (args.nucleus == "1H") or diastereo_me_pairs
+    )
+    sym_weight = not args.no_sym_weight
+    tier2_perm_enabled = not args.no_tier2_perm
+
+    ds_train, ds_val, ds_test, ds_meta = load_3way_datasets(
+        data_path,
+        min_signals=args.min_signals,
+        sym_weight=sym_weight,
+        include_me_pairs=diastereo_me_pairs,
+        return_perm_buckets=tier2_perm_enabled,
+    )
     node_in_dim = ds_train.node_dim
     edge_in_dim = ds_train.edge_dim
 
@@ -542,7 +706,8 @@ def main():
     print(
         f"Loaded {data_path} | nucleus={args.nucleus} | "
         f"Train={len(ds_train)}, Val={len(ds_val)}, Test={len(ds_test)} | "
-        f"node_in_dim={node_in_dim}, edge_in_dim={edge_in_dim} | device={device}",
+        f"node_in_dim={node_in_dim}, edge_in_dim={edge_in_dim} | "
+        f"sym_weight={sym_weight}, me_pairs={diastereo_me_pairs}, tier2={tier2_perm_enabled} | device={device}",
         flush=True,
     )
 
@@ -580,8 +745,6 @@ def main():
     else:
         lambda_penalty = 1.0 if cm_norm == "L1" else 5.0
 
-    ch2_pair_head = (args.nucleus == "1H") and (not args.no_ch2_pair_head)
-
     net_params = {
         "node_in_dim": node_in_dim,
         "edge_in_dim": edge_in_dim,
@@ -606,10 +769,20 @@ def main():
     n_params = sum(p.numel() for p in net.parameters())
     print(f"Model: SparseNMRMPNN | Parameters: {n_params:,} ({n_params / 1e6:.3f}M) | ch2_pair_head={ch2_pair_head}", flush=True)
 
+    carried_tier2_state = None
     if args.weights:
         sd = torch.load(args.weights, map_location=device, weights_only=True)
         net.load_state_dict(sd, strict=True)
         print(f"Loaded pretrained weights from: {args.weights}", flush=True)
+        meta_candidate = re.sub(r"(\.best)?\.state$", ".json", args.weights)
+        if os.path.exists(meta_candidate):
+            try:
+                with open(meta_candidate) as f_m:
+                    prev_meta = json.load(f_m)
+                if isinstance(prev_meta, dict) and isinstance(prev_meta.get("tier2_perm_state"), dict):
+                    carried_tier2_state = prev_meta["tier2_perm_state"]
+            except Exception:
+                pass
 
     ckpt_dir = args.ckpt_dir or os.path.join(root_dir, f"checkpoints_{args.nucleus}")
     plots_dir = args.plots_dir or os.path.join(root_dir, f"plots_{args.nucleus}")
@@ -620,9 +793,14 @@ def main():
     beta_tag = f"b{str(args.beta).replace('.', 'p')}"
     loss_tag = f"betatnll_nu{args.student_nu:g}".replace(".", "p") if args.loss_type == "beta_t_nll" else "betanll"
     tag_part = f"_{args.tag}" if args.tag else ""
+    sym_tag = "_sym" if sym_weight else ""
+    perm_tag = "_perm" if tier2_perm_enabled else ""
 
     for stage in stages:
-        stage_name = f"mpnn_{args.nucleus}{tag_part}_{stage}_{loss_tag}_{beta_tag}.{int(time.time() % 1e8):08d}"
+        stage_name = (
+            f"mpnn_{args.nucleus}{tag_part}_{stage}_{loss_tag}_{beta_tag}{sym_tag}{perm_tag}"
+            f".{int(time.time() % 1e8):08d}"
+        )
         prefix = os.path.join(ckpt_dir, stage_name)
         meta_out = {
             "net_name": "SparseNMRMPNN",
@@ -637,14 +815,18 @@ def main():
             "beta": args.beta,
             "cm_norm": cm_norm,
             "lambda_penalty": lambda_penalty,
-            "ch2_perm_invariant": not args.no_ch2_perm,
+            "ch2_perm_invariant": ch2_perm,
             "ch2_pair_head": ch2_pair_head,
+            "diastereo_me_pairs": diastereo_me_pairs,
+            "sym_weight": sym_weight,
+            "tier2_perm_enabled": tier2_perm_enabled,
+            "tier2_perm_state": carried_tier2_state,
             "args": vars(args),
         }
         with open(f"{prefix}.json", "w") as f:
             json.dump(meta_out, f, indent=2)
 
-        train_stage(
+        _best_path, _summary, stage_tier2_state = train_stage(
             net=net,
             stage=stage,
             dl_train=dl_train,
@@ -659,13 +841,30 @@ def main():
             min_std_ppm=min_std_ppm,
             lambda_penalty=lambda_penalty,
             cm_norm=cm_norm,
+            sym_weight=sym_weight,
+            diastereo_me_pairs=diastereo_me_pairs,
+            tier2_perm_enabled=tier2_perm_enabled,
+            carried_tier2_state=carried_tier2_state,
         )
 
+        # Persist final learned Tier-2 EM state into stage JSON and hand off to next stage
+        if stage_tier2_state is not None:
+            carried_tier2_state = stage_tier2_state
+            meta_out["tier2_perm_state"] = stage_tier2_state
+            with open(f"{prefix}.json", "w") as f:
+                json.dump(meta_out, f, indent=2)
+
         if args.smoke_test:
-            for ext in [".json", ".best.state", ".summary.json", "_metrics.csv"]:
+            for ext in [
+                ".json", ".best.state", ".summary.json", "_metrics.csv",
+                "_perm_history.csv", ".best_perm_summary.csv",
+            ]:
                 p = prefix + ext
                 if os.path.exists(p):
                     os.remove(p)
+            perm_png = os.path.join(plots_dir, f"{stage_name}.perm.best.png")
+            if os.path.exists(perm_png):
+                os.remove(perm_png)
             print(f"[SMOKE TEST] Cleaned up temporary files for stage '{stage}'.", flush=True)
 
 

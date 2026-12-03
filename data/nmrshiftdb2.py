@@ -407,19 +407,73 @@ def shift_signature(canon_smi: str, shift_dict: Dict[int, float]) -> Tuple[str, 
     return (canon_smi, vals)
 
 
-def get_ch2_partner_indices(mol_h: Chem.Mol, stereospecific: bool = False) -> np.ndarray:
+PERM_BUCKETS_1H = [
+    "CH3_Ac",
+    "CH3_O",
+    "CH3_N",
+    "CH3_C",
+    "CH2_ring",
+    "CH2_acyc",
+    "CH_arom",
+    "CH_sp2",
+    "CH_sp3_ring",
+    "CH_sp3_acyc",
+]
+
+PERM_BUCKETS_13C = [
+    "C_CH3_Ac",
+    "C_CH3_O",
+    "C_CH3_N",
+    "C_CH3_C",
+    "C_arom_CH",
+    "C_arom_quat",
+    "C=O",
+    "C_sp2_CH",
+    "C_sp2_other",
+    "C_CH2_ring",
+    "C_CH2_acyc",
+    "C_CH_ring",
+    "C_CH_acyc",
+    "C_quat_sp3",
+]
+
+
+def get_perm_bucket_names(nucleus: str) -> List[str]:
+    """Return ordered list of automatic Tier-2 chemical bucket names (1-indexed via names[bid - 1])."""
+    return list(PERM_BUCKETS_1H) if str(nucleus) == "1H" else list(PERM_BUCKETS_13C)
+
+
+def get_diastereo_pair_info(
+    mol_h: Chem.Mol,
+    include_me_pairs: bool = True,
+    stereospecific: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Return local involution `partner` of shape (N,) int32.
-    - For unassigned small-molecule CH2 groups (`stereospecific=False`):
-        partner[h1] = h2, partner[h2] = h1
-    - For stereospecifically assigned structures (e.g., 3D NMR proteins with
-      stereospecific HB2/HB3 assignments, `stereospecific=True`):
-        partner[i] = i for all i (no permutation swapping).
+    Compute Tier-1 topological diastereotopic pair involution and 3H pooling indices
+    (exact O(N) port of GNN v4 `atom_features.get_diastereo_pair_info`):
+      1) `partner` of shape `(N,)` int32:
+         - For every CH2 carbon (Z==6, 2 explicit Hs h1 < h2): partner[h1]=h2, partner[h2]=h1.
+         - When `include_me_pairs=True`, for every parent heavy atom P bonded to exactly 2
+           topologically equivalent methyl carbons (c1 < c2, identical CanonicalRankAtoms with
+           chirality, each carbon having 3 explicit Hs and 1 heavy neighbor P) — covering
+           i-Pr (-CHMe2), cyclic/acyclic gem-diMe (-CMe2-, =CMe2), and hindered -NMe2:
+               partner[c1] = c2, partner[c2] = c1         (13C diastereotopic methyl pair)
+               partner[hs1[r]] = hs2[r] for r=0,1,2       (1H diastereotopic methyl pair)
+         - For stereospecific structures (e.g. 3D NMR proteins, `stereospecific=True`):
+               partner[i] = i everywhere (no swapping).
+      2) `pair_pool_idx` of shape `(N, 3)` int32:
+         - For the 3 Hs `[ha, hb, hc]` (sorted ascending) of any Tier-1 diastereotopic methyl:
+               pair_pool_idx[h] = [ha, hb, hc]
+           so `ProbabilisticResNetHead` pools all 3 rotating methyl protons in lockstep.
+         - For all other atoms: pair_pool_idx[i] = [i, i, i] (exact identity).
     """
     n_atoms = mol_h.GetNumAtoms()
     partner = np.arange(n_atoms, dtype=np.int32)
+    pair_pool_idx = np.repeat(np.arange(n_atoms, dtype=np.int32)[:, None], 3, axis=1)
     if stereospecific:
-        return partner
+        return partner, pair_pool_idx
+
+    # 1. CH2 proton pairs (1H)
     for atom in mol_h.GetAtoms():
         if atom.GetAtomicNum() != 6:
             continue
@@ -428,7 +482,299 @@ def get_ch2_partner_indices(mol_h: Chem.Mol, stereospecific: bool = False) -> np
             h1, h2 = h_idxs[0], h_idxs[1]
             partner[h1] = h2
             partner[h2] = h1
+
+    # 2. Diastereotopic methyl pairs on a common parent heavy atom (13C & 1H)
+    if include_me_pairs:
+        try:
+            ranks = list(Chem.CanonicalRankAtoms(mol_h, breakTies=False, includeChirality=True))
+        except Exception:
+            ranks = list(range(n_atoms))
+
+        for parent in mol_h.GetAtoms():
+            if parent.GetAtomicNum() == 1:
+                continue
+            me_by_rank: Dict[int, List[Tuple[int, List[int]]]] = {}
+            for nb in parent.GetNeighbors():
+                if nb.GetAtomicNum() != 6:
+                    continue
+                nb_neighbors = list(nb.GetNeighbors())
+                hs = sorted(x.GetIdx() for x in nb_neighbors if x.GetAtomicNum() == 1)
+                heavy_nbs = [x.GetIdx() for x in nb_neighbors if x.GetAtomicNum() != 1]
+                if len(hs) == 3 and len(heavy_nbs) == 1:
+                    c_idx = nb.GetIdx()
+                    rk = ranks[c_idx] if c_idx < len(ranks) else c_idx
+                    me_by_rank.setdefault(rk, []).append((c_idx, hs))
+
+            for grp in me_by_rank.values():
+                if len(grp) != 2:
+                    continue
+                grp.sort(key=lambda t: t[0])
+                (c1, hs1), (c2, hs2) = grp[0], grp[1]
+                if partner[c1] == c1 and partner[c2] == c2:
+                    partner[c1] = c2
+                    partner[c2] = c1
+                if all(partner[h] == h for h in hs1 + hs2):
+                    for ha, hb in zip(hs1, hs2):
+                        partner[ha] = hb
+                        partner[hb] = ha
+                    for h in hs1:
+                        pair_pool_idx[h] = hs1
+                    for h in hs2:
+                        pair_pool_idx[h] = hs2
+
+    return partner, pair_pool_idx
+
+
+def get_ch2_partner_indices(
+    mol_h: Chem.Mol, stereospecific: bool = False, include_me_pairs: bool = False
+) -> np.ndarray:
+    """Backward-compatible helper returning only the local Tier-1 involution array `(N,)` int32."""
+    partner, _ = get_diastereo_pair_info(
+        mol_h, include_me_pairs=include_me_pairs, stereospecific=stereospecific
+    )
     return partner
+
+
+def get_symmetry_signal_weights(
+    mol_h: Chem.Mol, shift_dict: Dict[int, float], tol: float = 1e-3
+) -> np.ndarray:
+    """
+    Compute per-atom 1/n symmetry-equivalence signal weights of shape `(N,)` float32
+    (exact O(N log N) port of GNN v4 `atom_features.get_symmetry_signal_weights`):
+      - Partition observed atoms by RDKit topological symmetry class
+        `Chem.CanonicalRankAtoms(mol_h, breakTies=False, includeChirality=True)`;
+      - Cluster observed shifts within `tol` (1e-3 ppm) inside each symmetry class so
+        equivalent atoms (CH3: 1/3, t-Bu: 1/9, symmetric Ph ortho: 1/2, equal CH2: 1/2)
+        total weight 1.0 per unique experimental NMR signal while diastereotopic signals
+        with distinct shifts keep weight 1.0 each;
+      - Unobserved atoms get weight 0.0.
+    """
+    n_atoms = mol_h.GetNumAtoms()
+    weights = np.zeros(n_atoms, dtype=np.float32)
+    if not shift_dict:
+        return weights
+
+    try:
+        ranks = list(Chem.CanonicalRankAtoms(mol_h, breakTies=False, includeChirality=True))
+    except Exception:
+        ranks = list(range(n_atoms))
+
+    by_rank: Dict[int, List[Tuple[int, float]]] = {}
+    for k, v in shift_dict.items():
+        a_idx = int(k)
+        if 0 <= a_idx < n_atoms:
+            rk = ranks[a_idx] if a_idx < len(ranks) else a_idx
+            by_rank.setdefault(rk, []).append((a_idx, float(v)))
+
+    tol_f = float(tol)
+    for items in by_rank.values():
+        if len(items) == 1:
+            weights[items[0][0]] = 1.0
+            continue
+        items.sort(key=lambda t: t[1])
+        clusters = [[items[0]]]
+        for a_idx, val in items[1:]:
+            if (val - clusters[-1][-1][1]) <= tol_f:
+                clusters[-1].append((a_idx, val))
+            else:
+                clusters.append([(a_idx, val)])
+        for cl in clusters:
+            inv_n = np.float32(1.0 / float(len(cl)))
+            for a_idx, _ in cl:
+                weights[a_idx] = inv_n
+    return weights
+
+
+def _is_carbonyl_carbon(atom: Chem.Atom) -> bool:
+    if atom.GetAtomicNum() != 6:
+        return False
+    for b in atom.GetBonds():
+        if b.GetBondType() == Chem.BondType.DOUBLE and b.GetOtherAtom(atom).GetAtomicNum() == 8:
+            return True
+    return False
+
+
+def _methyl_parent_bucket_offset(methyl_carbon: Chem.Atom) -> int:
+    """Classify a CH3 carbon by its single heavy neighbor: 0=Ac(C=O), 1=O, 2=N, 3=C/S/P/other."""
+    heavy_nbs = [nb for nb in methyl_carbon.GetNeighbors() if nb.GetAtomicNum() != 1]
+    if len(heavy_nbs) != 1:
+        return 3
+    gp = heavy_nbs[0]
+    if _is_carbonyl_carbon(gp):
+        return 0
+    z = gp.GetAtomicNum()
+    if z == 8:
+        return 1
+    if z == 7:
+        return 2
+    return 3
+
+
+def classify_perm_bucket(mol_h: Chem.Mol, atom_idx: int, nucleus: str) -> int:
+    """
+    Return 1-based automatic Tier-2 chemical bucket ID for `atom_idx`, or 0 if ineligible
+    (wrong element or exchangeable OH/NH/SH proton). Exact parity with GNN v4.
+    """
+    a = mol_h.GetAtomWithIdx(int(atom_idx))
+    if str(nucleus) == "1H":
+        if a.GetAtomicNum() != 1:
+            return 0
+        nbs = list(a.GetNeighbors())
+        if not nbs:
+            return 0
+        p = nbs[0]
+        if p.GetAtomicNum() != 6:
+            return 0  # exclude exchangeable OH/NH/SH
+        nh = sum(1 for nb in p.GetNeighbors() if nb.GetAtomicNum() == 1)
+        if nh == 3:
+            return 1 + _methyl_parent_bucket_offset(p)
+        if nh == 2:
+            return 5 if p.IsInRing() else 6
+        if nh == 1:
+            if p.GetIsAromatic():
+                return 7
+            if p.GetHybridization() == Chem.rdchem.HybridizationType.SP2:
+                return 8
+            return 9 if p.IsInRing() else 10
+        return 0
+    else:
+        if a.GetAtomicNum() != 6:
+            return 0
+        nh = sum(1 for nb in a.GetNeighbors() if nb.GetAtomicNum() == 1)
+        hyb = a.GetHybridization()
+        if a.GetIsAromatic():
+            return 5 if nh == 1 else 6
+        if _is_carbonyl_carbon(a):
+            return 7
+        if hyb == Chem.rdchem.HybridizationType.SP2:
+            return 8 if nh == 1 else 9
+        if hyb == Chem.rdchem.HybridizationType.SP:
+            return 9
+        if nh == 3:
+            return 1 + _methyl_parent_bucket_offset(a)
+        if nh == 2:
+            return 10 if a.IsInRing() else 11
+        if nh == 1:
+            return 12 if a.IsInRing() else 13
+        return 14
+
+
+def get_perm_bucket_and_unit_ids(
+    mol_h: Chem.Mol,
+    shift_dict: Dict[int, float],
+    nucleus: str,
+    tier1_partner: Optional[np.ndarray] = None,
+    tol: float = 1e-3,
+    stereospecific: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Precompute per-atom Tier-2 chemical bucket IDs (`perm_bucket`, `(N,)` int16) and
+    atomic signal-unit IDs (`perm_unit`, `(N,)` int32) in strictly O(N log N) time
+    (exact parity with GNN v4 `atom_features.get_perm_bucket_and_unit_ids`).
+    """
+    n_atoms = mol_h.GetNumAtoms()
+    perm_bucket = np.zeros(n_atoms, dtype=np.int16)
+    perm_unit = np.full(n_atoms, -1, dtype=np.int32)
+    if stereospecific or not shift_dict:
+        return perm_bucket, perm_unit
+
+    val_dict = {int(k): float(v) for k, v in shift_dict.items() if 0 <= int(k) < n_atoms}
+    if not val_dict:
+        return perm_bucket, perm_unit
+
+    try:
+        ranks = list(Chem.CanonicalRankAtoms(mol_h, breakTies=False, includeChirality=True))
+    except Exception:
+        ranks = list(range(n_atoms))
+
+    is_1h = str(nucleus) == "1H"
+    tol_f = float(tol)
+
+    # Exclude Tier-1 diastereotopic methyl atoms so Tier 2 never interferes with Tier 1
+    tier1_me_atoms = set()
+    if tier1_partner is not None:
+        for i in range(n_atoms):
+            if int(tier1_partner[i]) != i:
+                a = mol_h.GetAtomWithIdx(i)
+                if a.GetAtomicNum() == 6:
+                    tier1_me_atoms.add(i)
+                elif a.GetAtomicNum() == 1:
+                    nbs = list(a.GetNeighbors())
+                    if nbs and nbs[0].GetAtomicNum() == 6:
+                        nh_p = sum(1 for nb in nbs[0].GetNeighbors() if nb.GetAtomicNum() == 1)
+                        if nh_p == 3:
+                            tier1_me_atoms.add(i)
+
+    next_uid = 0
+    handled_atoms = set()
+
+    # Group 1H CH2 protons per parent carbon (and symmetry-equivalent CH2 carbons with matching shift pair)
+    if is_1h:
+        ch2_groups: Dict[Tuple[int, int, int], List[Tuple[Tuple[float, ...], List[int]]]] = {}
+        for c in mol_h.GetAtoms():
+            if c.GetAtomicNum() != 6:
+                continue
+            hs = sorted(nb.GetIdx() for nb in c.GetNeighbors() if nb.GetAtomicNum() == 1)
+            if len(hs) != 2:
+                continue
+            obs_hs = [h for h in hs if h in val_dict and h not in tier1_me_atoms]
+            if not obs_hs:
+                continue
+            bid = 5 if c.IsInRing() else 6
+            c_idx = c.GetIdx()
+            c_rk = ranks[c_idx] if c_idx < len(ranks) else c_idx
+            sh_tup = tuple(sorted(val_dict[h] for h in obs_hs))
+            ch2_groups.setdefault((bid, c_rk, len(obs_hs)), []).append((sh_tup, obs_hs))
+            for h in obs_hs:
+                handled_atoms.add(h)
+
+        for (bid, _c_rk, _n_obs), entries in ch2_groups.items():
+            clusters = []
+            for sh_tup, obs_hs in entries:
+                placed = False
+                for cl in clusters:
+                    ref_sh = cl[0][0]
+                    if all(abs(a - b) <= tol_f for a, b in zip(sh_tup, ref_sh)):
+                        cl.append((sh_tup, obs_hs))
+                        placed = True
+                        break
+                if not placed:
+                    clusters.append([(sh_tup, obs_hs)])
+            for cl in clusters:
+                uid = next_uid
+                next_uid += 1
+                for _sh, obs_hs in cl:
+                    for h in obs_hs:
+                        perm_bucket[h] = bid
+                        perm_unit[h] = uid
+
+    # Remaining observed atoms: cluster by (bucket, sym_rank) and shift within tol
+    by_b_rk: Dict[Tuple[int, int], List[Tuple[int, float]]] = {}
+    for a_idx, val in val_dict.items():
+        if a_idx in handled_atoms or a_idx in tier1_me_atoms or a_idx >= n_atoms:
+            continue
+        bid = classify_perm_bucket(mol_h, a_idx, nucleus)
+        if bid <= 0:
+            continue
+        rk = ranks[a_idx] if a_idx < len(ranks) else a_idx
+        by_b_rk.setdefault((bid, rk), []).append((a_idx, val))
+
+    for (bid, _rk), items in by_b_rk.items():
+        items.sort(key=lambda t: (t[1], t[0]))
+        clusters = [[items[0]]]
+        for a_idx, val in items[1:]:
+            if (val - clusters[-1][-1][1]) <= tol_f:
+                clusters[-1].append((a_idx, val))
+            else:
+                clusters.append([(a_idx, val)])
+        for cl in clusters:
+            uid = next_uid
+            next_uid += 1
+            for a_idx, _ in cl:
+                perm_bucket[a_idx] = bid
+                perm_unit[a_idx] = uid
+
+    return perm_bucket, perm_unit
 
 
 def _compute_signed_tetrahedral_volumes(mol_h: Chem.Mol, pos: Optional[np.ndarray]) -> np.ndarray:
@@ -808,8 +1154,8 @@ def featurize_mol_sparse(
 
 
 def _featurize_worker(task):
-    """Multiprocessing worker: prepare 3D/H + O(N) sparse featurization for one molecule."""
-    mol_bytes, gen_3d, r_cut, max_spatial_neighbors, seed = task
+    """Multiprocessing worker: prepare 3D/H + O(N) sparse featurization + v4 symmetry/Tier-1/Tier-2 metadata."""
+    mol_bytes, pending_13c, pending_1h, gen_3d, r_cut, max_spatial_neighbors, seed = task
     mol = Chem.Mol(mol_bytes)
     local_stats: collections.Counter = collections.Counter()
     mol_h, has_3d = prepare_mol_with_hs(mol, gen_3d=gen_3d, seed=seed, stats=local_stats)
@@ -819,8 +1165,35 @@ def _featurize_worker(task):
         r_cut=r_cut,
         max_spatial_neighbors=max_spatial_neighbors,
     )
-    ch2_partner = get_ch2_partner_indices(mol_h, stereospecific=False)
-    return node_attr, src, dst, edge_attr, ch2_partner, has_3d, dict(local_stats)
+    ch2_partner, pair_pool_idx = get_diastereo_pair_info(
+        mol_h, include_me_pairs=True, stereospecific=False
+    )
+    ch2_partner_ch2only, _ = get_diastereo_pair_info(
+        mol_h, include_me_pairs=False, stereospecific=False
+    )
+
+    spec_meta_13c = []
+    for _ck, cleaned in pending_13c:
+        sw = get_symmetry_signal_weights(mol_h, cleaned, tol=1e-3)
+        pb, pu = get_perm_bucket_and_unit_ids(
+            mol_h, cleaned, "13C", tier1_partner=ch2_partner, tol=1e-3
+        )
+        spec_meta_13c.append((sw, pb, pu))
+
+    spec_meta_1h = []
+    for _hk, cleaned in pending_1h:
+        sw = get_symmetry_signal_weights(mol_h, cleaned, tol=1e-3)
+        pb, pu = get_perm_bucket_and_unit_ids(
+            mol_h, cleaned, "1H", tier1_partner=ch2_partner, tol=1e-3
+        )
+        spec_meta_1h.append((sw, pb, pu))
+
+    return (
+        node_attr, src, dst, edge_attr,
+        ch2_partner, ch2_partner_ch2only, pair_pool_idx,
+        spec_meta_13c, spec_meta_1h,
+        has_3d, dict(local_stats),
+    )
 
 
 def _stream_sdf_source(
@@ -962,17 +1335,25 @@ def _stream_sdf_source(
     if not pending_jobs:
         return
 
-    worker_args = [(job[0], gen_3d, r_cut, max_spatial_neighbors, seed) for job in pending_jobs]
+    worker_args = [
+        (job[0], job[3], job[4], gen_3d, r_cut, max_spatial_neighbors, seed)
+        for job in pending_jobs
+    ]
     n_workers = max(1, min(int(workers), len(worker_args)))
     print(f"Featurizing {len(worker_args)} molecules from {source_tag} using {n_workers} workers...")
 
     def _collect(job_meta, res):
         _, canon_smi, mol_id, pending_13c, pending_1h = job_meta
-        node_attr, src, dst, edge_attr, ch2_partner, has_3d, local_stats = res
+        (
+            node_attr, src, dst, edge_attr,
+            ch2_partner, ch2_partner_ch2only, pair_pool_idx,
+            spec_meta_13c, spec_meta_1h,
+            has_3d, local_stats,
+        ) = res
         stats.update(local_stats)
         n_nodes = node_attr.shape[0]
 
-        for ck, cleaned in pending_13c:
+        for (ck, cleaned), (sw, pb, pu) in zip(pending_13c, spec_meta_13c):
             shift = np.zeros(n_nodes, dtype=np.float32)
             mask = np.zeros(n_nodes, dtype=bool)
             for a_idx, val in cleaned.items():
@@ -985,7 +1366,12 @@ def _stream_sdf_source(
                 "edge_attr": edge_attr,
                 "shift": shift,
                 "mask": mask,
+                "sym_weight": sw,
                 "ch2_partner": ch2_partner,
+                "ch2_partner_ch2only": ch2_partner_ch2only,
+                "pair_pool_idx": pair_pool_idx,
+                "perm_bucket": pb,
+                "perm_unit": pu,
                 "canon_smi": canon_smi,
                 "mol_id": f"{mol_id}:{ck}",
                 "has_3d": has_3d,
@@ -993,7 +1379,7 @@ def _stream_sdf_source(
             })
             stats[f"13c_kept_{source_tag}"] += 1
 
-        for hk, cleaned in pending_1h:
+        for (hk, cleaned), (sw, pb, pu) in zip(pending_1h, spec_meta_1h):
             shift = np.zeros(n_nodes, dtype=np.float32)
             mask = np.zeros(n_nodes, dtype=bool)
             for a_idx, val in cleaned.items():
@@ -1006,7 +1392,12 @@ def _stream_sdf_source(
                 "edge_attr": edge_attr,
                 "shift": shift,
                 "mask": mask,
+                "sym_weight": sw,
                 "ch2_partner": ch2_partner,
+                "ch2_partner_ch2only": ch2_partner_ch2only,
+                "pair_pool_idx": pair_pool_idx,
+                "perm_bucket": pb,
+                "perm_unit": pu,
                 "canon_smi": canon_smi,
                 "mol_id": f"{mol_id}:{hk}",
                 "has_3d": has_3d,
@@ -1072,14 +1463,33 @@ def save_sparse_dataset(
     dst = np.concatenate([r["dst"] for r in records], axis=0).astype(np.int32)
     shift = np.concatenate([r["shift"] for r in records], axis=0).astype(np.float32)
     mask = np.concatenate([r["mask"] for r in records], axis=0).astype(bool)
+    sym_weight = np.concatenate([r["sym_weight"] for r in records], axis=0).astype(np.float32)
     ch2_partner = np.concatenate([r["ch2_partner"] for r in records], axis=0).astype(np.int32)
+    ch2_partner_ch2only = np.concatenate([r["ch2_partner_ch2only"] for r in records], axis=0).astype(np.int32)
+    pair_pool_idx = np.concatenate([r["pair_pool_idx"] for r in records], axis=0).astype(np.int32)
+    perm_bucket = np.concatenate([r["perm_bucket"] for r in records], axis=0).astype(np.int16)
+    perm_unit = np.concatenate([r["perm_unit"] for r in records], axis=0).astype(np.int32)
+
+    # Diagnostic summary for v4 symmetry weighting, Tier-1 pairs, and Tier-2 buckets
+    n_labeled = int(mask.sum())
+    eff_signals = float(sym_weight.sum())
+    n_t2_atoms = int((perm_bucket > 0).sum())
+    # Count Tier-1 paired labeled atoms (comparing against local atom index per molecule)
+    local_idx = np.concatenate([np.arange(int(nn), dtype=np.int32) for nn in n_node])
+    n_t1_all_labeled = int(((ch2_partner != local_idx) & mask).sum())
+    n_t1_ch2only_labeled = int(((ch2_partner_ch2only != local_idx) & mask).sum())
 
     summary = {
         "nucleus": nucleus,
+        "v4_features": True,
         "n_mols": int(n_mols),
         "n_nodes_total": int(node_attr.shape[0]),
         "n_edges_total": int(edge_attr.shape[0]),
-        "n_labeled_atoms": int(mask.sum()),
+        "n_labeled_atoms": n_labeled,
+        "n_effective_sym_signals": round(eff_signals, 2),
+        "n_tier1_paired_labeled_atoms": n_t1_all_labeled,
+        "n_tier1_me_pair_labeled_atoms": n_t1_all_labeled - n_t1_ch2only_labeled,
+        "n_tier2_eligible_atoms": n_t2_atoms,
         "node_dim": int(node_attr.shape[1]),
         "edge_dim": int(edge_attr.shape[1]),
         "max_atoms_in_dataset": int(n_node.max()),
@@ -1107,7 +1517,12 @@ def save_sparse_dataset(
         dst=dst,
         shift=shift,
         mask=mask,
+        sym_weight=sym_weight,
         ch2_partner=ch2_partner,
+        ch2_partner_ch2only=ch2_partner_ch2only,
+        pair_pool_idx=pair_pool_idx,
+        perm_bucket=perm_bucket,
+        perm_unit=perm_unit,
         split=splits,
         has_3d=has_3d,
         smi=smi.astype(str),
@@ -1119,7 +1534,10 @@ def save_sparse_dataset(
         f"[{nucleus}] Saved {out_path} | mols={n_mols} "
         f"(train={split_counts['train']}, val={split_counts['val']}, test={split_counts['test']}) | "
         f"unique_smi=({len(split_smis['train'])}, {len(split_smis['val'])}, {len(split_smis['test'])}) | "
-        f"labeled_atoms={int(mask.sum())} | node_dim={node_attr.shape[1]}, edge_dim={edge_attr.shape[1]} | "
+        f"labeled_atoms={n_labeled} (eff_sym_signals={eff_signals:.1f}, "
+        f"tier1_paired={n_t1_all_labeled}, tier1_me={n_t1_all_labeled - n_t1_ch2only_labeled}, "
+        f"tier2_atoms={n_t2_atoms}) | "
+        f"node_dim={node_attr.shape[1]}, edge_dim={edge_attr.shape[1]} | "
         f"max_N={int(n_node.max())}, avg_deg={edge_attr.shape[0]/node_attr.shape[0]:.1f} | 3D={100*has_3d.mean():.1f}%"
     )
     return summary

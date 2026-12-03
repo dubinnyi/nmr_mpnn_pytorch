@@ -95,7 +95,12 @@ class ProbabilisticResNetHead(nn.Module):
             self.split_norm = nn.LayerNorm(split_h)
             self.split_fc2 = nn.Linear(split_h, out_dim)
 
-    def forward(self, x: torch.Tensor, ch2_partner: torch.Tensor = None):
+    def forward(
+        self,
+        x: torch.Tensor,
+        ch2_partner: torch.Tensor = None,
+        pair_pool_idx: torch.Tensor = None,
+    ):
         # Always run probabilistic heads in FP32 to prevent bf16 quantization at high 13C shifts
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             x_f = x.float()
@@ -111,32 +116,50 @@ class ProbabilisticResNetHead(nn.Module):
                 n_tot = x_f.shape[0]
                 partner = ch2_partner.to(device=x_f.device, dtype=torch.long)
                 arange_n = torch.arange(n_tot, device=x_f.device, dtype=torch.long)
-                is_ch2 = (partner != arange_n).unsqueeze(-1)
-                if bool(is_ch2.any()):
-                    x_part = x_f[partner]
-                    mu_part = mu[partner]
-                    var_part = var[partner]
+                is_pair = (partner != arange_n).unsqueeze(-1)
+                if bool(is_pair.any()):
+                    if pair_pool_idx is not None:
+                        # Pool rotating 3H methyl protons of Tier-1 diastereotopic methyl pairs
+                        # (for CH2 protons and 13C methyl carbons, pair_pool_idx[i]=[i,i,i] -> exact identity).
+                        pool = pair_pool_idx.to(device=x_f.device, dtype=torch.long)
+                        p0, p1, p2 = pool[:, 0], pool[:, 1], pool[:, 2]
+                        x_eff = (x_f[p0] + x_f[p1] + x_f[p2]) / 3.0
+                        mu_eff = (mu[p0] + mu[p1] + mu[p2]) / 3.0
+                        var_eff = (var[p0] + var[p1] + var[p2]) / 3.0
+                        rep_self = p0
+                        rep_part = p0[partner]
+                    else:
+                        x_eff = x_f
+                        mu_eff = mu
+                        var_eff = var
+                        rep_self = arange_n
+                        rep_part = partner
 
-                    x_sym = 0.5 * (x_f + x_part)
-                    x_diff = x_f - x_part
+                    x_part = x_eff[partner]
+                    mu_part = mu_eff[partner]
+                    var_part = var_eff[partner]
+
+                    x_sym = 0.5 * (x_eff + x_part)
+                    x_diff = x_eff - x_part
                     x_asym_mag = torch.sqrt(x_diff * x_diff + 1e-12) - 1e-6
                     pair_in = torch.cat([x_sym, x_asym_mag], dim=-1)
 
                     raw_delta = self.split_fc2(F.relu(self.split_norm(self.split_fc1(pair_in))))
                     delta = F.softplus(raw_delta, beta=5.0)
 
-                    mu_bar = 0.5 * (mu + mu_part)
-                    var_sym = 0.5 * (var + var_part)
+                    mu_bar = 0.5 * (mu_eff + mu_part)
+                    var_sym = 0.5 * (var_eff + var_part)
 
+                    # Canonical pair slots shared across all K heads AND across all 3H of each Tier-1 methyl
                     slot_sign = torch.where(
-                        arange_n < partner,
+                        rep_self < rep_part,
                         torch.tensor(-0.5, device=x_f.device, dtype=mu.dtype),
                         torch.tensor(0.5, device=x_f.device, dtype=mu.dtype),
                     ).unsqueeze(-1)
-                    mu_ch2 = mu_bar + slot_sign * delta
+                    mu_pair = mu_bar + slot_sign * delta
 
-                    mu = torch.where(is_ch2, mu_ch2, mu)
-                    var = torch.where(is_ch2, var_sym, var)
+                    mu = torch.where(is_pair, mu_pair, mu)
+                    var = torch.where(is_pair, var_sym, var)
         return mu, var
 
 
@@ -381,6 +404,7 @@ class SparseNMRMPNN(nn.Module):
         batch_idx: torch.Tensor,
         mol_idx: torch.Tensor = None,
         ch2_partner: torch.Tensor = None,
+        pair_pool_idx: torch.Tensor = None,
     ):
         if node_attr.shape[0] > 1 or not self.training:
             x0 = self.input_norm(node_attr.float()).to(node_attr.dtype)
@@ -416,7 +440,7 @@ class SparseNMRMPNN(nn.Module):
             head_mus = []
             head_vars = []
             for head in self.heads:
-                mu_k, var_k = head(h_fp32, ch2_partner=ch2_partner)
+                mu_k, var_k = head(h_fp32, ch2_partner=ch2_partner, pair_pool_idx=pair_pool_idx)
                 head_mus.append(mu_k)
                 head_vars.append(var_k)
 
